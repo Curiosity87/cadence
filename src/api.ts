@@ -51,6 +51,7 @@ export type Booking = {
   invitee_name: string;
   invitee_email: string;
   invitee_timezone: string;
+  company: string;
   notes: string;
   status: "active" | "cancelled";
   cancel_reason: string;

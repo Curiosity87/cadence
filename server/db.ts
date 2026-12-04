@@ -59,6 +59,8 @@ export type Booking = {
   invitee_name: string;
   invitee_email: string;
   invitee_timezone: string;
+  /** Optional company name the invitee entered. */
+  company: string;
   notes: string;
   status: "active" | "cancelled";
   cancel_reason: string;
@@ -143,6 +145,7 @@ export function openDatabase(file = process.env.DB_PATH ?? "data/cadence.db"): D
     calendar_provider: "TEXT NOT NULL DEFAULT ''",
     calendar_event_id: "TEXT NOT NULL DEFAULT ''",
     sequence: "INTEGER NOT NULL DEFAULT 0",
+    company: "TEXT NOT NULL DEFAULT ''",
   });
   db.exec("UPDATE bookings SET calendar_provider = 'google' WHERE calendar_provider = '' AND calendar_event_id != ''");
   db.exec("UPDATE event_types SET location_kind = 'online_meeting' WHERE location_kind = 'google_meet'");

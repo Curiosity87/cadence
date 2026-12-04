@@ -120,6 +120,47 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     })();
   }
 
+  /**
+   * Sends a new booking to config.webhook in the background, in the format the MGX control panel
+   * expects at POST /api/bokningar. The booking token is the id, so a retry never creates a duplicate.
+   * A webhook failure is logged and retried a few times, but never fails the booking.
+   */
+  function postWebhook(token: string) {
+    const hook = config.webhook;
+    if (!hook) return;
+    const { booking: b, eventType } = bookingContext(bookingByToken(token));
+    const payload = {
+      namn: b.invitee_name,
+      foretag: b.company || b.invitee_name,
+      epost: b.invitee_email,
+      typ: "demo",
+      tid: b.start_utc,
+      minuter: Math.min(480, Math.max(15, eventType.duration)),
+      meddelande: [eventType.title, b.notes].filter(Boolean).join("\n\n").slice(0, 5000),
+      kalla: new URL(config.publicUrl).host,
+      id: b.token,
+    };
+    void (async () => {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          const res = await fetch(hook.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(hook.secret ? { Authorization: `Bearer ${hook.secret}` } : {}) },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (res.ok) return void console.log(`Booking ${b.id} sent to webhook (${res.status})`);
+          const detail = (await res.text()).slice(0, 300);
+          console.error(`Webhook answered ${res.status} for booking ${b.id}: ${detail}`);
+          if (res.status >= 400 && res.status < 500 && res.status !== 429) return; // won't get better by retrying
+        } catch (err) {
+          console.error(`Webhook failed for booking ${b.id} (attempt ${attempt}):`, (err as Error).message);
+        }
+        await new Promise((r) => setTimeout(r, attempt * 15_000));
+      }
+    })();
+  }
+
   async function createCalendarEvent(b: Booking) {
     const { eventType, host } = bookingContext(b);
     const provider = connected(host);
@@ -210,8 +251,8 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
       );
       if (!ok) throw new HttpError(409, "That time is no longer available. Please pick another.");
       db.prepare(
-        `INSERT INTO bookings (token, event_type_id, start_utc, end_utc, invitee_name, invitee_email, invitee_timezone, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO bookings (token, event_type_id, start_utc, end_utc, invitee_name, invitee_email, invitee_timezone, company, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         token,
         eventType.id,
@@ -220,6 +261,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
         name,
         email,
         timezone,
+        String(body.company ?? "").trim().slice(0, 200),
         String(body.notes ?? "").slice(0, 2000),
         new Date().toISOString(),
       );
@@ -230,6 +272,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     }
     await createCalendarEvent(bookingByToken(token));
     notify({ kind: "booked" }, token);
+    postWebhook(token);
     res.status(201).json(bookingView(bookingByToken(token)));
   });
 

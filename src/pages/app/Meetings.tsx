@@ -60,7 +60,7 @@ export function Meetings() {
                     <span>{formatTime(row.start_utc, tz)} – {formatTime(row.end_utc, tz)}</span>
                   </div>
                   <div>
-                    <strong>{row.invitee_name}</strong>
+                    <strong>{row.invitee_name}</strong>{row.company && <span className="muted"> · {row.company}</span>}
                     <div className="muted">{m.eventType} <strong>{row.event_title}</strong></div>
                     {open === row.id && (
                       <div style={{ marginTop: 12, fontSize: 14, lineHeight: 1.7 }}>
