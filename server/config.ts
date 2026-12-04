@@ -5,6 +5,8 @@ export type Config = {
   google: { clientId: string; clientSecret: string } | null;
   /** tenant: "common", "organizations", or your directory (tenant) ID. */
   microsoft: { clientId: string; clientSecret: string; tenant: string } | null;
+  /** Posts every new booking to this URL (e.g. the MGX control panel's /api/bokningar). */
+  webhook: { url: string; secret: string } | null;
   smtp: {
     host: string;
     port: number;
@@ -27,6 +29,7 @@ export function loadConfig(env = process.env): Config {
       env.MICROSOFT_CLIENT_ID && env.MICROSOFT_CLIENT_SECRET
         ? { clientId: env.MICROSOFT_CLIENT_ID, clientSecret: env.MICROSOFT_CLIENT_SECRET, tenant: env.MICROSOFT_TENANT_ID || "common" }
         : null,
+    webhook: env.BOOKING_WEBHOOK_URL ? { url: env.BOOKING_WEBHOOK_URL, secret: env.BOOKING_WEBHOOK_SECRET ?? "" } : null,
     smtp: env.SMTP_HOST
       ? {
           host: env.SMTP_HOST,

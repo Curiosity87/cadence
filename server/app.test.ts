@@ -137,3 +137,48 @@ test("event types without an online meeting don't touch the calendar", async () 
     t.close();
   }
 });
+
+test("a new booking is posted to the webhook in the MGX panel format", async () => {
+  const received: { auth: string | undefined; body: Record<string, unknown> }[] = [];
+  const hook = express().use(express.json()).post("/hook", (req, res) => {
+    received.push({ auth: req.headers.authorization, body: req.body });
+    res.status(201).json({ id: 1 });
+  });
+  const hookServer = hook.listen(0);
+  const hookUrl = `http://127.0.0.1:${(hookServer.address() as AddressInfo).port}/hook`;
+
+  const db = openDatabase(":memory:");
+  db.prepare("UPDATE event_types SET min_notice_minutes = 0").run();
+  const config = loadConfig({ PUBLIC_URL: "https://boka.test", BOOKING_WEBHOOK_URL: hookUrl, BOOKING_WEBHOOK_SECRET: "s3cret" });
+  const providers: Providers = { google: fakeProvider("google", []), microsoft: fakeProvider("microsoft", []) };
+  const server = express().use("/api", createApi(db, { config, providers, smtp: null })).listen(0);
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  try {
+    const [slot] = await firstSlots(base, 1);
+    const res = await fetch(`${base}/public/kim/30min/book`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Anna Andersson", email: "anna@batvarvet.se", company: "Båtvarvet AB", notes: "Tre verkstäder", timezone: "UTC", start: slot }),
+    });
+    assert.equal(res.status, 201);
+    const { booking } = (await res.json()) as { booking: { token: string; company: string } };
+    assert.equal(booking.company, "Båtvarvet AB");
+    for (let i = 0; i < 50 && received.length === 0; i++) await settle();
+    assert.equal(received.length, 1);
+    assert.equal(received[0].auth, "Bearer s3cret");
+    assert.deepEqual(received[0].body, {
+      namn: "Anna Andersson",
+      foretag: "Båtvarvet AB",
+      epost: "anna@batvarvet.se",
+      typ: "demo",
+      tid: slot,
+      minuter: 30,
+      meddelande: "30 Minute Meeting\n\nTre verkstäder",
+      kalla: "boka.test",
+      id: booking.token,
+    });
+  } finally {
+    server.close();
+    hookServer.close();
+  }
+});

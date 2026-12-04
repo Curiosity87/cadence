@@ -47,6 +47,14 @@ Settings) each get an email. The invitee's email carries a calendar invite (`.ic
 cancels itself on later changes. Under **Settings → Email notifications** choose how they are sent:
 
 - **SMTP server**: set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` and `SMTP_FROM`.
+
+### Booking webhook (optional)
+
+Set `BOOKING_WEBHOOK_URL` (and `BOOKING_WEBHOOK_SECRET`, sent as `Authorization: Bearer …`) to post every new
+booking to another system, for example the MGX control panel (`https://admin.mgxtechnology.com/api/bokningar`).
+The body is JSON in the panel's format: `namn`, `foretag` (the optional Company field, or the name), `epost`,
+`typ: "demo"`, `tid`, `minuter`, `meddelande`, `kalla` (the host of `PUBLIC_URL`) and `id` (the booking token,
+so a retry is never a duplicate). Failures are logged and retried a few times; they never fail the booking.
 - **My Microsoft 365 mailbox**: sent through Microsoft Graph from the connected account (see
   below). No SMTP needed, and it works even where SMTP AUTH is disabled in Microsoft 365.
 
