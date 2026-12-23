@@ -16,6 +16,11 @@ export type Host = {
   calendar_email: string;
   /** How notification emails are delivered. */
   email_via: "smtp" | "microsoft";
+  /** scrypt "salt:hash" in hex; '' means the account can't log in yet. */
+  password_hash: string;
+  /** sha256 of the outstanding password reset token, and when it expires (ISO). */
+  reset_hash: string;
+  reset_expires: string;
 };
 
 export type Language = "en" | "sv";
@@ -127,6 +132,12 @@ export function openDatabase(file = process.env.DB_PATH ?? "data/cadence.db"): D
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS bookings_start ON bookings (start_utc);
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+      expires TEXT NOT NULL
+    );
   `);
   renameColumns(db, "hosts", { google_refresh_token: "calendar_refresh_token", google_email: "calendar_email" });
   addMissingColumns(db, "hosts", {
@@ -135,6 +146,9 @@ export function openDatabase(file = process.env.DB_PATH ?? "data/cadence.db"): D
     calendar_refresh_token: "TEXT NOT NULL DEFAULT ''",
     calendar_email: "TEXT NOT NULL DEFAULT ''",
     email_via: "TEXT NOT NULL DEFAULT 'smtp'",
+    password_hash: "TEXT NOT NULL DEFAULT ''",
+    reset_hash: "TEXT NOT NULL DEFAULT ''",
+    reset_expires: "TEXT NOT NULL DEFAULT ''",
   });
   db.exec("UPDATE hosts SET calendar_provider = 'google' WHERE calendar_provider = '' AND calendar_refresh_token != ''");
   renameColumns(db, "bookings", { meet_url: "meeting_url", google_event_id: "calendar_event_id" });
@@ -187,11 +201,17 @@ function seed(db: DatabaseSync) {
     VALUES (1, ?, ?, ?, ?, ?, ?, ?)
   `);
   insertEvent.run("15 Minute Meeting", "15min", "A quick intro call.", 15, "#f5c518", "online_meeting", "");
-  insertEvent.run("30 Minute Meeting", "30min", "Let's talk through your project.", 30, "#8247f5", "online_meeting", "");
   insertEvent.run("60 Minute Consultation", "60min", "An in-depth working session.", 60, "#0ae8f0", "phone", "I'll call the number you provide");
+  addStarterSetup(db, 1, "en");
+}
 
-  const insertRule = db.prepare(
-    "INSERT INTO availability_rules (host_id, weekday, start_minute, end_minute) VALUES (1, ?, ?, ?)",
-  );
-  for (let weekday = 1; weekday <= 5; weekday++) insertRule.run(weekday, 9 * 60, 17 * 60);
+/** What every new account starts with: one 30-minute event type and weekdays 9–17. */
+export function addStarterSetup(db: DatabaseSync, hostId: number, language: Language) {
+  const sv = language === "sv";
+  db.prepare(
+    `INSERT INTO event_types (host_id, title, slug, description, duration, color, location_kind, location_detail)
+     VALUES (?, ?, '30min', ?, 30, '#8247f5', 'online_meeting', '')`,
+  ).run(hostId, sv ? "30 minuters möte" : "30 Minute Meeting", sv ? "Vi går igenom ditt ärende." : "Let's talk through your project.");
+  const insertRule = db.prepare("INSERT INTO availability_rules (host_id, weekday, start_minute, end_minute) VALUES (?, ?, ?, ?)");
+  for (let weekday = 1; weekday <= 5; weekday++) insertRule.run(hostId, weekday, 9 * 60, 17 * 60);
 }

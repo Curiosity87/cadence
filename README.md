@@ -84,21 +84,28 @@ create a new one in Entra before then.
 
 ## Not included (yet)
 
-No login (the dashboard edits a single host), no reading busy times from the connected calendar, no
+No reading busy times from the connected calendar, no
 payments, teams or routing forms. The brand name is set in `src/brand.ts`.
 
 ## Self-hosting with Docker
 
 ```bash
 git clone <your-repo-url> cadence && cd cadence
-cp .env.example .env        # set ADMIN_PASSWORD
+cp .env.example .env        # set ADMIN_PASSWORD, SIGNUP_CODE and PUBLIC_URL
 docker compose up -d --build
 ```
 
-The app listens on port 3000 (change `PORT` in `.env`). The dashboard (`/app`) and its API are
-protected with HTTP Basic auth using `ADMIN_USER` / `ADMIN_PASSWORD`; booking pages stay public.
+The app listens on port 3000 (change `PORT` in `.env`). Each person has their own account with
+their own event types, availability, calendar and booking link; booking pages stay public.
+
+- **Log in** at `/login` with email (or booking-link username) and password.
+- **The first account** (host 1, from older versions) gets `ADMIN_PASSWORD` as its password on first
+  start. Change it under Settings afterwards; the variable is ignored once a password is set.
+- **New accounts** sign up at `/signup` with the invite code in `SIGNUP_CODE`. Empty closes registration.
+- **Forgot password** emails a one-hour link via SMTP. Without SMTP the link is printed in the server log.
+
 Data is kept in the `cadence-data` volume. Put it behind a reverse proxy with HTTPS (Caddy,
-Traefik, nginx) — Basic auth sends the password with every request, so don't expose it over plain HTTP.
+Traefik, nginx) and set `PUBLIC_URL` to the https address so the login cookie is only sent over HTTPS.
 
 Back up the database:
 

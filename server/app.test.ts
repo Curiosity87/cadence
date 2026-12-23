@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import express from "express";
 import type { AddressInfo } from "node:net";
 import { createApi } from "./app.ts";
+import { adoptAdminPassword } from "./auth.ts";
 import type { CalendarProvider, Providers } from "./calendar.ts";
 import { loadConfig } from "./config.ts";
 import { openDatabase } from "./db.ts";
@@ -27,8 +28,9 @@ function fakeProvider(id: "google" | "microsoft", calls: string[], mailbox?: Ema
 }
 
 /** Runs the real API against an in-memory database with recording fakes for calendars and SMTP. */
-async function setup(provider: "google" | "microsoft" = "google") {
+async function setup(provider: "google" | "microsoft" = "google", env: Record<string, string> = {}) {
   const db = openDatabase(":memory:");
+  adoptAdminPassword(db, "first-password");
   db.prepare("UPDATE hosts SET calendar_provider = ?, calendar_refresh_token = 'refresh' WHERE id = 1").run(provider);
   db.prepare("UPDATE event_types SET min_notice_minutes = 0").run();
   const calls: string[] = [];
@@ -36,12 +38,31 @@ async function setup(provider: "google" | "microsoft" = "google") {
   const graphMail: Email[] = [];
   const providers: Providers = { google: fakeProvider("google", calls), microsoft: fakeProvider("microsoft", calls, graphMail) };
 
-  const app = express().use("/api", createApi(db, { config: loadConfig({ PUBLIC_URL: "https://boka.test" }), providers, smtp: async (e) => void sent.push(e) }));
+  const app = express().use("/api", createApi(db, { config: loadConfig({ PUBLIC_URL: "https://boka.test", ...env }), providers, smtp: async (e) => void sent.push(e) }));
   const server = app.listen(0);
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
-  const send = (method: string, path: string, body: unknown) =>
-    fetch(base + path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), redirect: "manual" });
-  return { db, base, post: (p: string, b: unknown) => send("POST", p, b), put: (p: string, b: unknown) => send("PUT", p, b), calls, sent, graphMail, close: () => server.close() };
+  let cookie = "";
+  const send = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { "Content-Type": "application/json", cookie },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "manual",
+    });
+    const set = res.headers.get("set-cookie");
+    if (set) cookie = set.split(";")[0];
+    return res;
+  };
+  const t = {
+    db, base, calls, sent, graphMail,
+    get: (p: string) => send("GET", p),
+    post: (p: string, b: unknown = {}) => send("POST", p, b),
+    put: (p: string, b: unknown) => send("PUT", p, b),
+    logout: () => { cookie = ""; },
+    close: () => server.close(),
+  };
+  assert.equal((await t.post("/auth/login", { email: "kim@example.com", password: "first-password" })).status, 200);
+  return t;
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 10));
@@ -84,7 +105,7 @@ test("booking creates a meeting and emails both parties; reschedule and cancel f
 test("Microsoft 365: Teams meeting, Swedish emails sent from the O365 mailbox", async () => {
   const t = await setup("microsoft");
   try {
-    const me = (await (await fetch(`${t.base}/me`)).json()) as Record<string, unknown>;
+    const me = (await (await t.get("/me")).json()) as Record<string, unknown>;
     assert.equal((await t.put("/me", { ...me, language: "sv", email_via: "microsoft" })).status, 200);
     const [start] = await firstSlots(t.base, 1);
     const view = (await (await t.post("/public/kim/30min/book", { name: "Ada", email: "ada@example.com", timezone: "UTC", start })).json()) as {
@@ -106,11 +127,12 @@ test("Microsoft 365: Teams meeting, Swedish emails sent from the O365 mailbox", 
 test("connecting a calendar replaces the previous provider", async () => {
   const t = await setup("google");
   try {
-    const connect = await fetch(`${t.base}/calendar/microsoft/connect`, { redirect: "manual" });
+    const connect = await t.get("/calendar/microsoft/connect");
     const state = new URL(connect.headers.get("location")!).searchParams.get("state")!;
     const cb = await fetch(`${t.base}/calendar/microsoft/callback?code=abc&state=${state}`, { redirect: "manual" });
     assert.equal(cb.headers.get("location"), "/app/settings?calendar=connected&provider=microsoft");
-    const me = (await (await fetch(`${t.base}/me`)).json()) as Record<string, unknown>;
+    const me = (await (await t.get("/me")).json()) as Record<string, unknown>;
+    assert.equal(me.password_hash, undefined, "password hash never leaves the server");
     assert.equal(me.calendar_provider, "microsoft");
     assert.equal(me.calendar_email, "kim@microsoft.example");
     assert.equal(me.calendar_refresh_token, undefined, "refresh token never leaves the server");
@@ -133,6 +155,63 @@ test("event types without an online meeting don't touch the calendar", async () 
     const res = await t.post("/public/kim/60min/book", { name: "Bo", email: "bo@example.com", timezone: "UTC", start: Object.values(r.days)[0][0] });
     assert.equal(res.status, 201);
     assert.deepEqual(t.calls, []);
+  } finally {
+    t.close();
+  }
+});
+
+test("dashboard needs a session; signup needs the invite code; accounts can't see each other", async () => {
+  const t = await setup("google", { SIGNUP_CODE: "invite-123" });
+  try {
+    t.logout();
+    assert.equal((await t.get("/me")).status, 401);
+    assert.equal((await t.get("/event-types")).status, 401);
+    assert.equal((await t.post("/auth/login", { email: "kim@example.com", password: "wrong-password" })).status, 401);
+
+    const account = { name: "Bo", email: "bo@example.com", slug: "bo", password: "bo-password", language: "sv", timezone: "UTC" };
+    assert.equal((await t.post("/auth/signup", { ...account, code: "nope" })).status, 403);
+    assert.equal((await t.post("/auth/signup", { ...account, email: "KIM@example.com", code: "invite-123" })).status, 409);
+    assert.equal((await t.post("/auth/signup", { ...account, code: "invite-123" })).status, 201);
+
+    const mine = (await (await t.get("/event-types")).json()) as { id: number; title: string }[];
+    assert.deepEqual(mine.map((e) => e.title), ["30 minuters möte"], "new accounts get a starter event type");
+    const kims = t.db.prepare("SELECT id FROM event_types WHERE host_id = 1").all() as { id: number }[];
+    assert.equal((await t.get(`/event-types/${kims[0].id}`)).status, 404, "another host's event type is hidden");
+    assert.equal((await t.get("/public/bo/30min")).status, 200);
+
+    await t.post("/auth/logout");
+    assert.equal((await t.get("/me")).status, 401);
+    assert.equal((await t.post("/auth/login", { email: "bo@example.com", password: "bo-password" })).status, 200);
+  } finally {
+    t.close();
+  }
+});
+
+test("registration is closed without SIGNUP_CODE", async () => {
+  const t = await setup();
+  try {
+    const res = await t.post("/auth/signup", { name: "Bo", email: "bo@example.com", slug: "bo", password: "bo-password", code: "" });
+    assert.equal(res.status, 403);
+  } finally {
+    t.close();
+  }
+});
+
+test("password reset by email link: works once, then the old password and sessions stop working", async () => {
+  const t = await setup();
+  try {
+    t.logout();
+    assert.equal((await t.post("/auth/forgot", { email: "nobody@example.com" })).status, 200, "unknown emails look the same");
+    assert.equal((await t.post("/auth/forgot", { email: "kim@example.com" })).status, 200);
+    assert.equal(t.sent.length, 1);
+    const token = t.sent[0].text.match(/\/reset\/(\S+)/)![1];
+    assert.equal((await t.post("/auth/reset", { token, password: "short" })).status, 400);
+    assert.equal((await t.post("/auth/reset", { token, password: "new-password" })).status, 200);
+    assert.equal((await t.get("/me")).status, 200, "reset signs you in");
+    assert.equal((await t.post("/auth/reset", { token, password: "other-password" })).status, 400, "link works once");
+    t.logout();
+    assert.equal((await t.post("/auth/login", { email: "kim@example.com", password: "first-password" })).status, 401);
+    assert.equal((await t.post("/auth/login", { email: "kim", password: "new-password" })).status, 200, "username (link) works too");
   } finally {
     t.close();
   }

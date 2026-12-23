@@ -2,6 +2,8 @@
 export type Config = {
   /** Public base URL, e.g. https://boka.example.com. Used in emails and the Google OAuth redirect. */
   publicUrl: string;
+  /** Invite code required to create an account; '' closes registration. */
+  signupCode: string;
   google: { clientId: string; clientSecret: string } | null;
   /** tenant: "common", "organizations", or your directory (tenant) ID. */
   microsoft: { clientId: string; clientSecret: string; tenant: string } | null;
@@ -19,6 +21,7 @@ export function loadConfig(env = process.env): Config {
   const port = Number(env.SMTP_PORT ?? 587);
   return {
     publicUrl: (env.PUBLIC_URL ?? `http://localhost:${env.PORT ?? 5173}`).replace(/\/+$/, ""),
+    signupCode: env.SIGNUP_CODE ?? "",
     google:
       env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
         ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET }

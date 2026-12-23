@@ -13,6 +13,8 @@ export function Settings() {
   const [draft, setDraft] = useState<Owner | null>(host);
   const [error, setError] = useState("");
   const [params, setParams] = useSearchParams();
+  const [passwords, setPasswords] = useState({ current: "", password: "" });
+  const [passwordError, setPasswordError] = useState("");
 
   useEffect(() => setDraft(host), [host]);
 
@@ -43,6 +45,18 @@ export function Settings() {
   function submit(e: FormEvent) {
     e.preventDefault();
     void save();
+  }
+
+  async function changePassword(e: FormEvent) {
+    e.preventDefault();
+    setPasswordError("");
+    try {
+      await api("/auth/password", { body: passwords });
+      setPasswords({ current: "", password: "" });
+      toast(t.auth.passwordChanged);
+    } catch (err) {
+      setPasswordError((err as Error).message);
+    }
   }
 
   async function disconnect() {
@@ -152,6 +166,24 @@ export function Settings() {
           <span className="muted">{host.email_enabled ? s.emailOn : s.emailOff}</span>
         </p>
       </div>
+
+      <h2 style={{ fontSize: 18, margin: "28px 0 12px" }}>{t.auth.changePassword}</h2>
+      <form className="card" style={{ padding: "20px 24px" }} onSubmit={changePassword}>
+        <input type="text" autoComplete="username" value={host.email} readOnly hidden />
+        <div className="field">
+          <label htmlFor="currentPassword">{t.auth.currentPassword}</label>
+          <input id="currentPassword" type="password" required autoComplete="current-password" value={passwords.current}
+            onChange={(e) => setPasswords({ ...passwords, current: e.target.value })} />
+        </div>
+        <div className="field">
+          <label htmlFor="newPassword">{t.auth.newPassword}</label>
+          <input id="newPassword" type="password" required minLength={8} autoComplete="new-password" value={passwords.password}
+            onChange={(e) => setPasswords({ ...passwords, password: e.target.value })} />
+          <span className="hint">{t.auth.passwordHint}</span>
+        </div>
+        {passwordError && <p className="error" role="alert">{passwordError}</p>}
+        <button className="btn btn-primary">{t.auth.changePassword}</button>
+      </form>
     </div>
   );
 }

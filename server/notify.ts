@@ -203,7 +203,7 @@ export function createSmtpMailer(config: Config) {
       to: e.to,
       subject: e.subject,
       text: e.text,
-      html: e.html,
+      html: e.html || undefined,
       icalEvent: e.ics ? { method: e.ics.method, filename: "invite.ics", content: e.ics.content } : undefined,
     });
   };

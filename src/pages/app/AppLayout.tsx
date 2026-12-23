@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { Link, NavLink, Outlet } from "react-router";
-import { api, type Owner } from "../../api.ts";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { api, ApiError, type Owner } from "../../api.ts";
 import { CalendarIcon, ClockIcon, LinkIcon, UserIcon } from "../../components/Icons.tsx";
 import { Logo } from "../../components/Logo.tsx";
 import { useI18n } from "../../i18n.tsx";
@@ -13,10 +13,23 @@ export function AppLayout() {
   const { t } = useI18n();
   const [host, setHost] = useState<Owner | null>(null);
   const [message, setMessage] = useState("");
+  const navigate = useNavigate();
+  const { pathname, search } = useLocation();
 
   useEffect(() => {
-    api<Owner>("/me").then(setHost);
+    api<Owner>("/me")
+      .then(setHost)
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) navigate(`/login?next=${encodeURIComponent(pathname + search)}`, { replace: true });
+      });
+    // Only on first load; later 401s mean the session ended and the next load handles it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  async function logout() {
+    await api("/auth/logout", { body: {} });
+    navigate("/login");
+  }
 
   const toast = useCallback((msg: string) => {
     setMessage(msg);
@@ -45,11 +58,13 @@ export function AppLayout() {
               {t.nav.signedInAs} <strong>{host.name}</strong>
               <br />
               <Link to={`/${host.slug}`} target="_blank">{t.nav.viewBookingPage}</Link>
+              <br />
+              <button type="button" className="link-button" onClick={logout}>{t.nav.logout}</button>
             </div>
           )}
         </aside>
         <main className="main">
-          <Outlet />
+          {host && <Outlet />}
         </main>
       </div>
       {message && <div className="toast" role="status">{message}</div>}

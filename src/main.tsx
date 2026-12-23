@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Route, Routes } from "react-router";
 import { I18nProvider } from "./i18n.tsx";
 import { Landing } from "./pages/Landing.tsx";
+import { Forgot, Login, Reset, Signup } from "./pages/auth/Auth.tsx";
 import { AppLayout } from "./pages/app/AppLayout.tsx";
 import { Availability } from "./pages/app/Availability.tsx";
 import { EventTypeEditor } from "./pages/app/EventTypeEditor.tsx";
@@ -20,6 +21,10 @@ createRoot(document.getElementById("root")!).render(
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<Landing />} />
+          <Route path="/login" element={<Login />} />
+          <Route path="/signup" element={<Signup />} />
+          <Route path="/forgot" element={<Forgot />} />
+          <Route path="/reset/:token" element={<Reset />} />
           <Route path="/app" element={<AppLayout />}>
             <Route index element={<EventTypes />} />
             <Route path="event-types/:id" element={<EventTypeEditor />} />
