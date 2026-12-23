@@ -72,7 +72,7 @@ type FormProps = {
 
 function DetailsForm({ hostSlug, eventSlug, start, timezone, onBooked, onTaken }: FormProps) {
   const { t } = useI18n();
-  const [form, setForm] = useState({ name: "", email: "", notes: "" });
+  const [form, setForm] = useState({ name: "", email: "", company: "", notes: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -101,6 +101,10 @@ function DetailsForm({ hostSlug, eventSlug, start, timezone, onBooked, onTaken }
       <div className="field">
         <label htmlFor="email">{t.booking.email} *</label>
         <input id="email" type="email" required value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+      </div>
+      <div className="field">
+        <label htmlFor="company">{t.booking.company}</label>
+        <input id="company" autoComplete="organization" value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} />
       </div>
       <div className="field">
         <label htmlFor="notes">{t.booking.notes}</label>
