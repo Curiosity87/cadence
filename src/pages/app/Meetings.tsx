@@ -68,6 +68,7 @@ export function Meetings() {
                         <div><span className="muted">{m.location}:</span> {locationLabel(t, row.location_kind, host.calendar_provider)} {row.location_kind !== "online_meeting" && row.location_detail}</div>
                         {row.meeting_url && <div><span className="muted">{m.meetingLink}:</span> <a href={row.meeting_url} target="_blank" rel="noreferrer">{row.meeting_url}</a></div>}
                         <div><span className="muted">{m.inviteeTz}:</span> {row.invitee_timezone}</div>
+                        {answersOf(row.answers).map((a, i) => <div key={i}><span className="muted">{a.label}:</span> {a.answer}</div>)}
                         {row.notes && <div><span className="muted">{m.notes}:</span> {row.notes}</div>}
                         {row.cancel_reason && <div><span className="muted">{m.cancelReason}:</span> {row.cancel_reason}</div>}
                         <div><span className="muted">{m.booked}:</span> {formatLongDate(row.created_at, tz)}</div>
@@ -88,4 +89,12 @@ export function Meetings() {
       </div>
     </>
   );
+}
+
+function answersOf(json: string): { label: string; answer: string }[] {
+  try {
+    return (JSON.parse(json || "[]") as { label: string; answer: string }[]).filter((a) => a.answer);
+  } catch {
+    return [];
+  }
 }

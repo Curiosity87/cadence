@@ -33,6 +33,21 @@ and Mon–Fri 09:00–17:00 availability is seeded on first run.
   groups them by the invitee's local date, so DST and far-away time zones work correctly.
 - Slots respect minimum notice, booking window, buffers and start-time increments per event type.
 - Each booking re-checks the slot inside a write transaction, so a slot can't be double-booked.
+- With a calendar connected (below), times you're busy there are hidden too. Busy and tentative
+  events count; free, cancelled and "working elsewhere" don't. Slot lists cache the calendar for a
+  minute; the booking itself always re-reads it. If the calendar can't be read, booking still works.
+
+## Questions for invitees
+
+Each event type can ask up to 10 extra questions (Edit event type → Questions for invitees), each
+optional or required. Answers show in the host's email, under Meetings, in the calendar event and
+in the webhook. The booking form also has an optional Company field.
+
+## Embedding on your website
+
+**Embed** on an event type copies an `<iframe>` for its booking page. Inside a frame the page drops
+its margins. If a reverse proxy in front sends `X-Frame-Options` or a `frame-ancestors` CSP, allow
+your website there.
 
 ## Language
 
@@ -47,18 +62,23 @@ Settings) each get an email. The invitee's email carries a calendar invite (`.ic
 cancels itself on later changes. Under **Settings → Email notifications** choose how they are sent:
 
 - **SMTP server**: set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` and `SMTP_FROM`.
-
-### Booking webhook (optional)
-
-Set `BOOKING_WEBHOOK_URL` (and `BOOKING_WEBHOOK_SECRET`, sent as `Authorization: Bearer …`) to post every new
-booking to another system, for example the MGX control panel (`https://admin.mgxtechnology.com/api/bokningar`).
-The body is JSON in the panel's format: `namn`, `foretag` (the optional Company field, or the name), `epost`,
-`typ: "demo"`, `tid`, `minuter`, `meddelande`, `kalla` (the host of `PUBLIC_URL`) and `id` (the booking token,
-so a retry is never a duplicate). Failures are logged and retried a few times; they never fail the booking.
 - **My Microsoft 365 mailbox**: sent through Microsoft Graph from the connected account (see
   below). No SMTP needed, and it works even where SMTP AUTH is disabled in Microsoft 365.
 
 If neither is available, emails are only logged.
+
+**Reminders:** invitees also get an email 24 hours and 1 hour before the meeting. A reminder is
+skipped when the booking was made (or moved) closer to the start than that, and a rescheduled
+meeting gets fresh reminders.
+
+## Booking webhook (optional, per account)
+
+Under **Settings → Webhook** set an `https://` URL (and a secret, sent as `Authorization: Bearer …`)
+to post each new booking on your account to another system, for example the MGX control panel
+(`https://admin.mgxtechnology.com/api/bokningar`). The body is JSON in the panel's format: `namn`,
+`foretag` (the Company field, or the name), `epost`, `typ: "demo"`, `tid`, `minuter`, `meddelande`
+(event title, answers and notes), `kalla` (the host of `PUBLIC_URL`) and `id` (the booking token, so
+a retry is never a duplicate). Failures are logged and retried a few times; they never fail the booking.
 
 ## Calendar and video meetings: Google or Microsoft 365
 
@@ -92,8 +112,7 @@ create a new one in Entra before then.
 
 ## Not included (yet)
 
-No reading busy times from the connected calendar, no
-payments, teams or routing forms. The brand name is set in `src/brand.ts`.
+No payments, teams or routing forms. The brand name is set in `src/brand.ts`.
 
 ## Self-hosting with Docker
 

@@ -16,7 +16,15 @@ const config = loadConfig();
 const providers = { google: createGoogleProvider(config), microsoft: createMicrosoftProvider(config) };
 const db = openDatabase();
 adoptAdminPassword(db, process.env.ADMIN_PASSWORD ?? "");
-app.use("/api", createApi(db, { config, providers, smtp: createSmtpMailer(config) }));
+const api = createApi(db, { config, providers, smtp: createSmtpMailer(config) });
+app.use("/api", api);
+setInterval(() => {
+  try {
+    api.sendDueReminders();
+  } catch (err) {
+    console.error("Reminder run failed:", err);
+  }
+}, 60_000);
 
 if (production) {
   const dist = path.resolve("dist");

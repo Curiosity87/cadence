@@ -254,3 +254,6 @@ input, select, textarea { font: inherit; color: inherit; }
 }
 .link-button { background: none; border: 0; padding: 0; color: var(--primary); font: inherit; cursor: pointer; }
 .link-button:hover { text-decoration: underline; }
+.embedded body { background: transparent; }
+.embedded .booking-wrap { min-height: 0; padding: 0; }
+.embedded .booking-card { border: 0; box-shadow: none; }

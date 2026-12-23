@@ -1,11 +1,20 @@
-import type { CalendarProvider, ProviderAuth } from "./calendar.ts";
+import type { CalendarBusy, CalendarProvider, ProviderAuth } from "./calendar.ts";
 import { createTokenCache, jwtClaims, postForm, sleep } from "./calendar.ts";
 import type { Config } from "./config.ts";
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
 const SCOPES = ["openid", "email", "offline_access", "User.Read", "Calendars.ReadWrite", "Mail.Send"];
 
-type GraphEvent = { id: string; onlineMeeting?: { joinUrl?: string } | null };
+type GraphTime = { dateTime: string; timeZone: string };
+type GraphEvent = {
+  id: string;
+  onlineMeeting?: { joinUrl?: string } | null;
+  start?: GraphTime;
+  end?: GraphTime;
+  showAs?: string;
+  isCancelled?: boolean;
+  isAllDay?: boolean;
+};
 
 /**
  * Microsoft 365: events in the host's Outlook calendar with a Teams meeting, and optional email
@@ -30,7 +39,7 @@ export function createMicrosoftProvider(config: Config): CalendarProvider {
   );
 
   async function call(auth: ProviderAuth, path: string, method: string, body?: unknown) {
-    const res = await fetch(`${GRAPH}${path}`, {
+    const res = await fetch(path.startsWith("https://") ? path : `${GRAPH}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${await tokens.get(auth)}`,
@@ -40,7 +49,7 @@ export function createMicrosoftProvider(config: Config): CalendarProvider {
       body: body ? JSON.stringify(body) : undefined,
     });
     if (res.status === 202 || res.status === 204 || (method === "DELETE" && res.status === 404)) return null;
-    const data = (await res.json()) as GraphEvent & { error?: { message?: string } };
+    const data = (await res.json()) as GraphEvent & { value?: GraphEvent[]; "@odata.nextLink"?: string; error?: { message?: string } };
     if (!res.ok) throw new Error(`Microsoft Graph ${method} ${path} failed: ${data.error?.message ?? res.status}`);
     return data;
   }
@@ -108,6 +117,31 @@ export function createMicrosoftProvider(config: Config): CalendarProvider {
 
     async deleteEvent(auth, eventId) {
       await call(auth, `/me/events/${eventId}`, "DELETE");
+    },
+
+    async busy(auth, from, to, hostTimezone) {
+      // With the UTC preference, timed events come back as UTC wall-clock without an offset.
+      const instant = (t: GraphTime, allDay: boolean) =>
+        allDay
+          ? Temporal.PlainDate.from(t.dateTime.slice(0, 10)).toZonedDateTime(hostTimezone).toInstant().toString()
+          : Temporal.Instant.from(`${t.dateTime}Z`).toString();
+      const result: CalendarBusy[] = [];
+      const params = new URLSearchParams({
+        startDateTime: from,
+        endDateTime: to,
+        $select: "id,start,end,showAs,isCancelled,isAllDay",
+        $top: "500",
+      });
+      let next = `/me/calendarView?${params}`;
+      while (next) {
+        const page = await call(auth, next, "GET");
+        for (const e of page?.value ?? []) {
+          if (e.isCancelled || e.showAs === "free" || e.showAs === "workingElsewhere" || !e.start || !e.end) continue;
+          result.push({ start_utc: instant(e.start, !!e.isAllDay), end_utc: instant(e.end, !!e.isAllDay), eventId: e.id });
+        }
+        next = page?.["@odata.nextLink"] ?? "";
+      }
+      return result;
     },
 
     async sendMail(auth, email) {

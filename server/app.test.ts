@@ -4,12 +4,12 @@ import express from "express";
 import type { AddressInfo } from "node:net";
 import { createApi } from "./app.ts";
 import { adoptAdminPassword } from "./auth.ts";
-import type { CalendarProvider, Providers } from "./calendar.ts";
+import type { CalendarBusy, CalendarProvider, Providers } from "./calendar.ts";
 import { loadConfig } from "./config.ts";
 import { openDatabase } from "./db.ts";
 import type { Email } from "./notify.ts";
 
-function fakeProvider(id: "google" | "microsoft", calls: string[], mailbox?: Email[]): CalendarProvider {
+function fakeProvider(id: "google" | "microsoft", calls: string[], mailbox?: Email[], busy: CalendarBusy[] = []): CalendarProvider {
   return {
     id,
     meetingLabel: id === "google" ? "Google Meet" : "Microsoft Teams",
@@ -23,6 +23,7 @@ function fakeProvider(id: "google" | "microsoft", calls: string[], mailbox?: Ema
     moveEvent: async (_auth, eventId, start) => void calls.push(`${id} move ${eventId} ${start}`),
     deleteEvent: async (_auth, eventId) => void calls.push(`${id} delete ${eventId}`),
     revoke: async () => void calls.push(`${id} revoke`),
+    busy: async () => busy,
     sendMail: mailbox ? async (_auth, e) => void mailbox.push(e) : undefined,
   };
 }
@@ -36,10 +37,14 @@ async function setup(provider: "google" | "microsoft" = "google", env: Record<st
   const calls: string[] = [];
   const sent: Email[] = [];
   const graphMail: Email[] = [];
-  const providers: Providers = { google: fakeProvider("google", calls), microsoft: fakeProvider("microsoft", calls, graphMail) };
+  const calendarBusy: CalendarBusy[] = [];
+  const providers: Providers = {
+    google: fakeProvider("google", calls, undefined, calendarBusy),
+    microsoft: fakeProvider("microsoft", calls, graphMail, calendarBusy),
+  };
 
-  const app = express().use("/api", createApi(db, { config: loadConfig({ PUBLIC_URL: "https://boka.test", ...env }), providers, smtp: async (e) => void sent.push(e) }));
-  const server = app.listen(0);
+  const api = createApi(db, { config: loadConfig({ PUBLIC_URL: "https://boka.test", ...env }), providers, smtp: async (e) => void sent.push(e) });
+  const server = express().use("/api", api).listen(0);
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
   let cookie = "";
   const send = async (method: string, path: string, body?: unknown) => {
@@ -54,7 +59,7 @@ async function setup(provider: "google" | "microsoft" = "google", env: Record<st
     return res;
   };
   const t = {
-    db, base, calls, sent, graphMail,
+    db, base, calls, sent, graphMail, calendarBusy, api,
     get: (p: string) => send("GET", p),
     post: (p: string, b: unknown = {}) => send("POST", p, b),
     put: (p: string, b: unknown) => send("PUT", p, b),
@@ -217,7 +222,7 @@ test("password reset by email link: works once, then the old password and sessio
   }
 });
 
-test("a new booking is posted to the webhook in the MGX panel format", async () => {
+test("a new booking is posted to the host's webhook in the MGX panel format, with answers", async () => {
   const received: { auth: string | undefined; body: Record<string, unknown> }[] = [];
   const hook = express().use(express.json()).post("/hook", (req, res) => {
     received.push({ auth: req.headers.authorization, body: req.body });
@@ -225,23 +230,22 @@ test("a new booking is posted to the webhook in the MGX panel format", async () 
   });
   const hookServer = hook.listen(0);
   const hookUrl = `http://127.0.0.1:${(hookServer.address() as AddressInfo).port}/hook`;
-
-  const db = openDatabase(":memory:");
-  db.prepare("UPDATE event_types SET min_notice_minutes = 0").run();
-  const config = loadConfig({ PUBLIC_URL: "https://boka.test", BOOKING_WEBHOOK_URL: hookUrl, BOOKING_WEBHOOK_SECRET: "s3cret" });
-  const providers: Providers = { google: fakeProvider("google", []), microsoft: fakeProvider("microsoft", []) };
-  const server = express().use("/api", createApi(db, { config, providers, smtp: null })).listen(0);
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  const t = await setup();
   try {
-    const [slot] = await firstSlots(base, 1);
-    const res = await fetch(`${base}/public/kim/30min/book`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Anna Andersson", email: "anna@batvarvet.se", company: "Båtvarvet AB", notes: "Tre verkstäder", timezone: "UTC", start: slot }),
-    });
+    assert.equal((await t.put("/me", { ...(await (await t.get("/me")).json()), webhook_url: hookUrl })).status, 400, "https only");
+    // Set directly: the test hook is plain http.
+    t.db.prepare("UPDATE hosts SET webhook_url = ?, webhook_secret = 's3cret' WHERE id = 1").run(hookUrl);
+    const et = t.db.prepare("SELECT id FROM event_types WHERE slug = '30min'").get() as { id: number };
+    const questions = [{ id: "shops", label: "Antal verkstäder", required: true }];
+    assert.equal((await t.put(`/event-types/${et.id}`, { questions })).status, 200);
+
+    const [slot] = await firstSlots(t.base, 1);
+    const booking = { name: "Anna Andersson", email: "anna@batvarvet.se", company: "Båtvarvet AB", notes: "Tre verkstäder", timezone: "UTC", start: slot };
+    assert.equal((await t.post("/public/kim/30min/book", booking)).status, 400, "required question");
+    const res = await t.post("/public/kim/30min/book", { ...booking, answers: { shops: "3" } });
     assert.equal(res.status, 201);
-    const { booking } = (await res.json()) as { booking: { token: string; company: string } };
-    assert.equal(booking.company, "Båtvarvet AB");
+    const { booking: b } = (await res.json()) as { booking: { token: string; company: string } };
+    assert.equal(b.company, "Båtvarvet AB");
     for (let i = 0; i < 50 && received.length === 0; i++) await settle();
     assert.equal(received.length, 1);
     assert.equal(received[0].auth, "Bearer s3cret");
@@ -252,12 +256,54 @@ test("a new booking is posted to the webhook in the MGX panel format", async () 
       typ: "demo",
       tid: slot,
       minuter: 30,
-      meddelande: "30 Minute Meeting\n\nTre verkstäder",
+      meddelande: "30 Minute Meeting\n\nCompany: Båtvarvet AB\nAntal verkstäder: 3\n\nTre verkstäder",
       kalla: "boka.test",
-      id: booking.token,
+      id: b.token,
     });
+    const hostMail = t.sent.find((e) => e.to === "kim@example.com")!;
+    assert.match(hostMail.text, /Antal verkstäder: 3/);
   } finally {
-    server.close();
+    t.close();
     hookServer.close();
+  }
+});
+
+test("busy times in the connected calendar block slots and bookings", async () => {
+  const t = await setup();
+  try {
+    const [first, second] = await firstSlots(t.base, 2);
+    t.calendarBusy.push({ start_utc: first, end_utc: Temporal.Instant.from(first).add({ minutes: 30 }).toString(), eventId: "outlook-1" });
+    const res = await t.post("/public/kim/30min/book", { name: "Ada", email: "ada@example.com", timezone: "UTC", start: first });
+    assert.equal(res.status, 409, "a meeting in Outlook makes the slot unavailable");
+    const slots = await firstSlots(t.base, 3);
+    assert.ok(!slots.includes(first) && slots.includes(second), "and it disappears from the slot list");
+    t.db.prepare("UPDATE hosts SET calendar_refresh_token = '' WHERE id = 1").run();
+    assert.equal((await t.post("/public/kim/30min/book", { name: "Ada", email: "ada@example.com", timezone: "UTC", start: first })).status, 201,
+      "without a connected calendar only Cadence's own bookings count");
+  } finally {
+    t.close();
+  }
+});
+
+test("reminders go out 24 hours and 1 hour before, once each, and skip bookings made close to the start", async () => {
+  const t = await setup();
+  try {
+    const now = Temporal.Now.instant();
+    const insert = (token: string, hoursAway: number, flags: [number, number]) =>
+      t.db.prepare(
+        `INSERT INTO bookings (token, event_type_id, start_utc, end_utc, invitee_name, invitee_email, invitee_timezone, created_at, reminded_24h, reminded_1h)
+         VALUES (?, (SELECT id FROM event_types WHERE slug = '30min'), ?, ?, 'Ada', ?, 'UTC', ?, ?, ?)`,
+      ).run(token, now.add({ minutes: hoursAway * 60 }).toString(), now.add({ minutes: hoursAway * 60 + 30 }).toString(), `${token}@example.com`, now.toString(), ...flags);
+    insert("tomorrow", 23, [0, 0]);
+    insert("soon", 0.5, [0, 0]);
+    insert("later", 30, [0, 0]);
+    insert("made-late", 0.5, [1, 1]);
+    t.api.sendDueReminders(now);
+    t.api.sendDueReminders(now);
+    await settle();
+    assert.deepEqual(t.sent.map((e) => e.to).sort(), ["soon@example.com", "tomorrow@example.com"]);
+    assert.match(t.sent[0].subject, /^Reminder: /);
+  } finally {
+    t.close();
   }
 });

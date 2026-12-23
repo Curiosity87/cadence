@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
-import { api, type BookingView, type EventType, type Host } from "../../api.ts";
+import { api, type BookingView, type EventType, type Host, type Question } from "../../api.ts";
 import { SlotPicker } from "../../components/SlotPicker.tsx";
 import { useI18n } from "../../i18n.tsx";
 import { browserTimezone } from "../../time.ts";
@@ -41,6 +41,7 @@ export function EventPage() {
             eventSlug={eventSlug}
             start={start}
             timezone={timezone}
+            questions={data.eventType.questions ?? []}
             onBooked={(token) => navigate(`/booking/${token}`)}
             onTaken={() => setParams({ tz: timezone })}
           />
@@ -66,13 +67,15 @@ type FormProps = {
   eventSlug: string;
   start: string;
   timezone: string;
+  questions: Question[];
   onBooked: (token: string) => void;
   onTaken: () => void;
 };
 
-function DetailsForm({ hostSlug, eventSlug, start, timezone, onBooked, onTaken }: FormProps) {
+function DetailsForm({ hostSlug, eventSlug, start, timezone, questions, onBooked, onTaken }: FormProps) {
   const { t } = useI18n();
   const [form, setForm] = useState({ name: "", email: "", company: "", notes: "" });
+  const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -81,7 +84,7 @@ function DetailsForm({ hostSlug, eventSlug, start, timezone, onBooked, onTaken }
     setBusy(true);
     setError("");
     try {
-      const r = await api<BookingView>(`/public/${hostSlug}/${eventSlug}/book`, { body: { ...form, start, timezone } });
+      const r = await api<BookingView>(`/public/${hostSlug}/${eventSlug}/book`, { body: { ...form, answers, start, timezone } });
       onBooked(r.booking.token);
     } catch (err) {
       const taken = (err as { status?: number }).status === 409;
@@ -106,6 +109,17 @@ function DetailsForm({ hostSlug, eventSlug, start, timezone, onBooked, onTaken }
         <label htmlFor="company">{t.booking.company}</label>
         <input id="company" autoComplete="organization" value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} />
       </div>
+      {questions.map((q) => (
+        <div className="field" key={q.id}>
+          <label htmlFor={`q-${q.id}`}>{q.label}{q.required && " *"}</label>
+          <input
+            id={`q-${q.id}`}
+            required={q.required}
+            value={answers[q.id] ?? ""}
+            onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
+          />
+        </div>
+      ))}
       <div className="field">
         <label htmlFor="notes">{t.booking.notes}</label>
         <textarea id="notes" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} />

@@ -21,6 +21,10 @@ export type Host = {
   /** sha256 of the outstanding password reset token, and when it expires (ISO). */
   reset_hash: string;
   reset_expires: string;
+  /** Posts every new booking here (e.g. the MGX control panel); '' is off. */
+  webhook_url: string;
+  /** Sent as "Authorization: Bearer …" to the webhook. */
+  webhook_secret: string;
 };
 
 export type Language = "en" | "sv";
@@ -44,7 +48,13 @@ export type EventType = {
   buffer_minutes: number;
   max_days_ahead: number;
   slot_interval: number;
+  /** Extra questions on the booking form. Stored as JSON text in the database. */
+  questions: Question[];
 };
+
+export type Question = { id: string; label: string; required: boolean };
+/** A question as it was worded when the invitee answered it. */
+export type Answer = { label: string; answer: string };
 
 /** Weekly recurring window in the host's time zone. weekday: 1 = Monday ... 7 = Sunday (ISO). */
 export type AvailabilityRule = {
@@ -75,6 +85,11 @@ export type Booking = {
   calendar_event_id: string;
   /** Bumped on every change so calendar clients replace the earlier invite. */
   sequence: number;
+  /** Answers to the event type's questions, as JSON text. */
+  answers: string;
+  /** 1 once the 24-hour / 1-hour reminder has gone out (or was skipped); reset on reschedule. */
+  reminded_24h: number;
+  reminded_1h: number;
 };
 
 export function openDatabase(file = process.env.DB_PATH ?? "data/cadence.db"): DatabaseSync {
@@ -151,7 +166,10 @@ export function openDatabase(file = process.env.DB_PATH ?? "data/cadence.db"): D
     password_hash: "TEXT NOT NULL DEFAULT ''",
     reset_hash: "TEXT NOT NULL DEFAULT ''",
     reset_expires: "TEXT NOT NULL DEFAULT ''",
+    webhook_url: "TEXT NOT NULL DEFAULT ''",
+    webhook_secret: "TEXT NOT NULL DEFAULT ''",
   });
+  addMissingColumns(db, "event_types", { questions: "TEXT NOT NULL DEFAULT '[]'" });
   db.exec("UPDATE hosts SET calendar_provider = 'google' WHERE calendar_provider = '' AND calendar_refresh_token != ''");
   renameColumns(db, "bookings", { meet_url: "meeting_url", google_event_id: "calendar_event_id" });
   addMissingColumns(db, "bookings", {
@@ -160,6 +178,10 @@ export function openDatabase(file = process.env.DB_PATH ?? "data/cadence.db"): D
     calendar_event_id: "TEXT NOT NULL DEFAULT ''",
     sequence: "INTEGER NOT NULL DEFAULT 0",
     company: "TEXT NOT NULL DEFAULT ''",
+    answers: "TEXT NOT NULL DEFAULT '[]'",
+    // Existing bookings count as reminded so an upgrade doesn't send a burst of late reminders.
+    reminded_24h: "INTEGER NOT NULL DEFAULT 1",
+    reminded_1h: "INTEGER NOT NULL DEFAULT 1",
   });
   db.exec("UPDATE bookings SET calendar_provider = 'google' WHERE calendar_provider = '' AND calendar_event_id != ''");
   db.exec("UPDATE event_types SET location_kind = 'online_meeting' WHERE location_kind = 'google_meet'");

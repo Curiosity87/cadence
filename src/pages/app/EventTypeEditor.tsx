@@ -21,6 +21,7 @@ const blank: Draft = {
   buffer_minutes: 0,
   max_days_ahead: 60,
   slot_interval: 30,
+  questions: [],
 };
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
@@ -154,6 +155,43 @@ export function EventTypeEditor() {
             ))}
           </div>
         </div>
+      </div>
+
+      <h2 style={{ fontSize: 18, margin: "28px 0 6px" }}>{e.questions}</h2>
+      <p className="muted" style={{ fontSize: 14, marginBottom: 12 }}>{e.questionsHint}</p>
+      <div className="card" style={{ padding: 28 }}>
+        {draft.questions.map((q, i) => {
+          const update = (patch: Partial<typeof q>) => set("questions", draft.questions.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+          return (
+            <div key={q.id} className="row" style={{ marginBottom: 12, flexWrap: "wrap" }}>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 200 }}
+                required
+                aria-label={`${e.question} ${i + 1}`}
+                placeholder={e.question}
+                value={q.label}
+                onChange={(ev) => update({ label: ev.target.value })}
+              />
+              <label className="row" style={{ gap: 6, fontSize: 14 }}>
+                <input type="checkbox" checked={q.required} onChange={(ev) => update({ required: ev.target.checked })} />
+                {e.required}
+              </label>
+              <button type="button" className="btn btn-ghost" aria-label={e.removeQuestion} onClick={() => set("questions", draft.questions.filter((_, j) => j !== i))}>
+                ✕
+              </button>
+            </div>
+          );
+        })}
+        {draft.questions.length < 10 && (
+          <button
+            type="button"
+            className="btn btn-outline"
+            onClick={() => set("questions", [...draft.questions, { id: `q${Date.now().toString(36)}`, label: "", required: false }])}
+          >
+            {e.addQuestion}
+          </button>
+        )}
       </div>
 
       <h2 style={{ fontSize: 18, margin: "28px 0 12px" }}>{e.limits}</h2>

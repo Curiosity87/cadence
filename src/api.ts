@@ -23,7 +23,11 @@ export type Owner = Host & {
   providers_configured: { google: boolean; microsoft: boolean };
   smtp_configured: boolean;
   email_enabled: boolean;
+  webhook_url: string;
+  webhook_secret: string;
 };
+
+export type Question = { id: string; label: string; required: boolean };
 
 export type EventType = {
   id: number;
@@ -39,6 +43,7 @@ export type EventType = {
   buffer_minutes: number;
   max_days_ahead: number;
   slot_interval: number;
+  questions: Question[];
 };
 
 export type AvailabilityRule = { weekday: number; start_minute: number; end_minute: number };
@@ -52,6 +57,8 @@ export type Booking = {
   invitee_email: string;
   invitee_timezone: string;
   company: string;
+  /** JSON list of { label, answer }. */
+  answers: string;
   notes: string;
   status: "active" | "cancelled";
   cancel_reason: string;

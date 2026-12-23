@@ -15,6 +15,9 @@ import { EventPage } from "./pages/booking/EventPage.tsx";
 import { HostPage } from "./pages/booking/HostPage.tsx";
 import "./styles.css";
 
+// Inside an iframe on another site: drop the page margins so the booking card fills the frame.
+if (window.self !== window.top) document.documentElement.classList.add("embedded");
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <I18nProvider>

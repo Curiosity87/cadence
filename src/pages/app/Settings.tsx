@@ -167,6 +167,27 @@ export function Settings() {
         </p>
       </div>
 
+      <h2 style={{ fontSize: 18, margin: "28px 0 6px" }}>{s.webhookTitle}</h2>
+      <p className="muted" style={{ fontSize: 14, marginBottom: 12 }}>{s.webhookHint}</p>
+      <form
+        className="card"
+        style={{ padding: "20px 24px" }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <div className="field">
+          <label htmlFor="webhookUrl">{s.webhookUrl}</label>
+          <input id="webhookUrl" type="url" pattern="https://.*" value={draft.webhook_url} onChange={(e) => setDraft({ ...draft, webhook_url: e.target.value })} />
+        </div>
+        <div className="field">
+          <label htmlFor="webhookSecret">{s.webhookSecret}</label>
+          <input id="webhookSecret" type="password" autoComplete="off" value={draft.webhook_secret} onChange={(e) => setDraft({ ...draft, webhook_secret: e.target.value })} />
+        </div>
+        <button className="btn btn-primary">{t.common.save}</button>
+      </form>
+
       <h2 style={{ fontSize: 18, margin: "28px 0 12px" }}>{t.auth.changePassword}</h2>
       <form className="card" style={{ padding: "20px 24px" }} onSubmit={changePassword}>
         <input type="text" autoComplete="username" value={host.email} readOnly hidden />
