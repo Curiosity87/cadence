@@ -141,7 +141,9 @@ input, select, textarea { font: inherit; color: inherit; }
 .et-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 20px; }
 .et-card { border-top: 6px solid; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px; min-height: 196px; }
 .et-card h3 { font-size: 18px; }
-.et-card .actions { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.et-card .actions { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+.et-card .actions .btn-ghost { padding: 8px; }
+.et-card .actions .btn-outline { margin-left: auto; }
 .et-card.off { opacity: 0.55; }
 .share-bar { display: flex; align-items: center; gap: 12px; padding: 16px 20px; margin-bottom: 24px; flex-wrap: wrap; }
 

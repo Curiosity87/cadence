@@ -45,8 +45,10 @@ in the webhook. The booking form also has an optional Company field.
 
 ## Embedding on your website
 
-**Embed** on an event type copies an `<iframe>` for its booking page. Inside a frame the page drops
-its margins. If a reverse proxy in front sends `X-Frame-Options` or a `frame-ancestors` CSP, allow
+**Embed** on an event type copies an `<iframe data-cadence>` for its booking page plus a
+`<script src=".../embed.js">`. The script grows and shrinks the frame to fit each step and scrolls
+it into view when the step changes, so there is no scrollbar inside the frame. Inside a frame the
+page drops its margins. If a reverse proxy in front sends `X-Frame-Options` or a `frame-ancestors` CSP, allow
 your website there.
 
 ## Language

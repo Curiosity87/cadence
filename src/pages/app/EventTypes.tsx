@@ -19,7 +19,9 @@ export function EventTypes() {
     toast(t.common.linkCopied);
   };
   const copyEmbed = async (et: EventType) => {
-    const code = `<iframe src="${publicUrl(`/${et.slug}`)}" title="${et.title.replace(/"/g, "&quot;")}" style="width:100%;height:720px;border:0" loading="lazy"></iframe>`;
+    const code =
+      `<iframe data-cadence src="${publicUrl(`/${et.slug}`)}" title="${et.title.replace(/"/g, "&quot;")}" style="width:100%;height:720px;border:0"></iframe>\n` +
+      `<script src="${location.origin}/embed.js" async></script>`;
     await navigator.clipboard.writeText(code);
     toast(t.eventTypes.embedCopied);
   };
