@@ -5,14 +5,14 @@ import { buildEmails, type EmailContext } from "./notify.ts";
 
 const host: Host = {
   id: 1, name: "Kim Lidberg", slug: "kim", email: "kim@example.com", timezone: "Europe/Stockholm", welcome: "",
-  language: "en", calendar_provider: "google", calendar_refresh_token: "r", calendar_email: "", email_via: "smtp", password_hash: "", reset_hash: "", reset_expires: "",
+  language: "en", calendar_provider: "google", calendar_refresh_token: "r", calendar_email: "", email_via: "smtp", password_hash: "", reset_hash: "", reset_expires: "", webhook_url: "", webhook_secret: "",
 };
 const eventType = { id: 2, host_id: 1, title: "30 Minute Meeting", slug: "30min", duration: 30, location_kind: "online_meeting", location_detail: "" } as EventType;
 const booking: Booking = {
   id: 1, token: "tok-123", event_type_id: 2, start_utc: "2026-11-02T08:00:00Z", end_utc: "2026-11-02T08:30:00Z",
-  invitee_name: "Ada Lovelace", invitee_email: "ada@example.com", invitee_timezone: "America/New_York", notes: "Agenda; <b>pricing</b>",
+  invitee_name: "Ada Lovelace", invitee_email: "ada@example.com", invitee_timezone: "America/New_York", company: "", notes: "Agenda; <b>pricing</b>",
   status: "active", cancel_reason: "", created_at: "", meeting_url: "https://meet.google.com/abc-defg-hij",
-  calendar_provider: "google", calendar_event_id: "g1", sequence: 0,
+  calendar_provider: "google", calendar_event_id: "g1", sequence: 0, answers: "[]", reminded_24h: 0, reminded_1h: 0,
 };
 const ctx: EmailContext = { booking, eventType, host, publicUrl: "https://boka.example.com", meetingLabel: "Google Meet" };
 

@@ -17,7 +17,7 @@ const eventType: EventType = {
   min_notice_minutes: 0,
   buffer_minutes: 0,
   max_days_ahead: 365,
-  slot_interval: 30,
+  slot_interval: 30, questions: [],
 };
 
 // Monday 09:00–11:00 in Stockholm.

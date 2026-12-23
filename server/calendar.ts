@@ -27,12 +27,20 @@ export interface CalendarProvider {
   createEvent(auth: ProviderAuth, input: CalendarEventInput): Promise<{ eventId: string; meetingUrl: string }>;
   moveEvent(auth: ProviderAuth, eventId: string, start: string, end: string): Promise<void>;
   deleteEvent(auth: ProviderAuth, eventId: string): Promise<void>;
+  /**
+   * Times the host is busy in the connected calendar between two instants. All-day events are
+   * placed in hostTimezone. Free/transparent and cancelled events are left out.
+   */
+  busy(auth: ProviderAuth, from: string, to: string, hostTimezone: string): Promise<CalendarBusy[]>;
   revoke(refreshToken: string): Promise<void>;
   /** Present when the provider can send email from the connected mailbox. */
   sendMail?(auth: ProviderAuth, email: Email): Promise<void>;
 }
 
 export type Providers = Record<CalendarProviderId, CalendarProvider>;
+
+/** eventId lets a booking ignore its own calendar event when it is moved. */
+export type CalendarBusy = { start_utc: string; end_utc: string; eventId: string };
 
 /** Caches short-lived access tokens per refresh token and persists rotated refresh tokens. */
 export function createTokenCache(

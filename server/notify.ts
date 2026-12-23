@@ -1,11 +1,12 @@
 import nodemailer from "nodemailer";
 import type { Config } from "./config.ts";
-import type { Booking, EventType, Host, Language } from "./db.ts";
+import type { Answer, Booking, EventType, Host, Language } from "./db.ts";
 
 export type Change =
   | { kind: "booked" }
   | { kind: "rescheduled"; previousStart: string }
-  | { kind: "cancelled"; by: "invitee" | "host"; reason: string };
+  | { kind: "cancelled"; by: "invitee" | "host"; reason: string }
+  | { kind: "reminder" };
 
 export type EmailContext = {
   booking: Booking;
@@ -31,6 +32,7 @@ type Strings = {
   when: string;
   where: string;
   notes: string;
+  company: string;
   reason: string;
   previously: string;
   join: (label: string) => string;
@@ -44,6 +46,7 @@ type Strings = {
     updated: string;
     rescheduled: string;
     cancelled: string;
+    reminder: string;
   };
   hi: (name: string) => string;
   bookedInvitee: (host: string) => string;
@@ -54,6 +57,7 @@ type Strings = {
   cancelledByHost: (host: string) => string;
   hostCancelledOwn: (invitee: string) => string;
   inviteeCancelled: (invitee: string) => string;
+  reminderInvitee: (host: string) => string;
 };
 
 const STRINGS: Record<Language, Strings> = {
@@ -64,6 +68,7 @@ const STRINGS: Record<Language, Strings> = {
     when: "When",
     where: "Where",
     notes: "Notes",
+    company: "Company",
     reason: "Reason",
     previously: "Previously",
     join: (label) => `Join with ${label}`,
@@ -71,7 +76,7 @@ const STRINGS: Record<Language, Strings> = {
     viewMeetings: "View your meetings",
     bookAgain: "Book a new time",
     with: "with",
-    subject: { confirmed: "Confirmed", newEvent: "New event", updated: "Updated", rescheduled: "Rescheduled", cancelled: "Cancelled" },
+    subject: { confirmed: "Confirmed", newEvent: "New event", updated: "Updated", rescheduled: "Rescheduled", cancelled: "Cancelled", reminder: "Reminder" },
     hi: (name) => `Hi ${name},`,
     bookedInvitee: (host) => `your meeting with ${host} is scheduled.`,
     bookedHost: (invitee, email) => `${invitee} (${email}) booked a meeting with you.`,
@@ -81,6 +86,7 @@ const STRINGS: Record<Language, Strings> = {
     cancelledByHost: (host) => `${host} has cancelled your meeting.`,
     hostCancelledOwn: (invitee) => `You cancelled the meeting with ${invitee}.`,
     inviteeCancelled: (invitee) => `${invitee} cancelled their meeting with you.`,
+    reminderInvitee: (host) => `this is a reminder of your upcoming meeting with ${host}.`,
   },
   sv: {
     locale: "sv-SE",
@@ -89,6 +95,7 @@ const STRINGS: Record<Language, Strings> = {
     when: "När",
     where: "Var",
     notes: "Anteckningar",
+    company: "Företag",
     reason: "Anledning",
     previously: "Tidigare",
     join: (label) => `Anslut via ${label}`,
@@ -96,7 +103,7 @@ const STRINGS: Record<Language, Strings> = {
     viewMeetings: "Visa dina möten",
     bookAgain: "Boka en ny tid",
     with: "med",
-    subject: { confirmed: "Bekräftat", newEvent: "Ny bokning", updated: "Ändrat", rescheduled: "Ombokat", cancelled: "Avbokat" },
+    subject: { confirmed: "Bekräftat", newEvent: "Ny bokning", updated: "Ändrat", rescheduled: "Ombokat", cancelled: "Avbokat", reminder: "Påminnelse" },
     hi: (name) => `Hej ${name},`,
     bookedInvitee: (host) => `ditt möte med ${host} är bokat.`,
     bookedHost: (invitee, email) => `${invitee} (${email}) har bokat ett möte med dig.`,
@@ -106,6 +113,7 @@ const STRINGS: Record<Language, Strings> = {
     cancelledByHost: (host) => `${host} har avbokat ert möte.`,
     hostCancelledOwn: (invitee) => `Du avbokade mötet med ${invitee}.`,
     inviteeCancelled: (invitee) => `${invitee} har avbokat sitt möte med dig.`,
+    reminderInvitee: (host) => `en påminnelse om ditt kommande möte med ${host}.`,
   },
 };
 
@@ -144,7 +152,12 @@ export function buildEmails(change: Change, ctx: EmailContext): Email[] {
         }),
         email(host.email, title(s.subject.newEvent, withInvitee), {
           intro: s.bookedHost(b.invitee_name, b.invitee_email),
-          rows: [...details(hostTz), ...(b.notes ? ([[s.notes, b.notes]] as const) : [])],
+          rows: [
+            ...details(hostTz),
+            ...(b.company ? ([[s.company, b.company]] as const) : []),
+            ...parseAnswers(b.answers).map((a) => [a.label, a.answer] as const),
+            ...(b.notes ? ([[s.notes, b.notes]] as const) : []),
+          ],
           link: joinLink,
           footer: { label: s.viewMeetings, url: dashboardUrl },
         }),
@@ -167,6 +180,15 @@ export function buildEmails(change: Change, ctx: EmailContext): Email[] {
         }),
       ];
     }
+    case "reminder":
+      return [
+        email(b.invitee_email, title(s.subject.reminder, withHost), {
+          intro: greet(s.reminderInvitee(host.name)),
+          rows: details(inviteeTz),
+          link: joinLink,
+          footer: { label: s.manage, url: manageUrl },
+        }),
+      ];
     case "cancelled": {
       const reason = change.reason ? ([[s.reason, change.reason]] as const) : [];
       const byInvitee = change.by === "invitee";
@@ -304,4 +326,14 @@ function escape(s: string) {
 
 function linkify(s: string) {
   return /^https?:\/\/\S+$/.test(s) ? `<a href="${escape(s)}" style="color:#006bff">${escape(s)}</a>` : escape(s);
+}
+
+/** Answers as stored on a booking; empty answers are left out. */
+export function parseAnswers(json: string): Answer[] {
+  try {
+    const list = JSON.parse(json || "[]") as Answer[];
+    return Array.isArray(list) ? list.filter((a) => a && a.answer) : [];
+  } catch {
+    return [];
+  }
 }

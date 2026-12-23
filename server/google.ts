@@ -1,4 +1,4 @@
-import type { CalendarProvider, ProviderAuth } from "./calendar.ts";
+import type { CalendarBusy, CalendarProvider, ProviderAuth } from "./calendar.ts";
 import { createTokenCache, jwtClaims, postForm, sleep } from "./calendar.ts";
 import type { Config } from "./config.ts";
 
@@ -7,8 +7,13 @@ const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 const SCOPES = ["openid", "email", "https://www.googleapis.com/auth/calendar.events"];
 
+type GoogleTime = { dateTime?: string; date?: string };
 type GoogleEvent = {
   id: string;
+  start?: GoogleTime;
+  end?: GoogleTime;
+  status?: string;
+  transparency?: string;
   hangoutLink?: string;
   conferenceData?: { entryPoints?: { entryPointType: string; uri: string }[] };
 };
@@ -35,7 +40,7 @@ export function createGoogleProvider(config: Config): CalendarProvider {
       body: body ? JSON.stringify(body) : undefined,
     });
     if (res.status === 204 || (method === "DELETE" && (res.status === 404 || res.status === 410))) return null;
-    const data = (await res.json()) as GoogleEvent & { error?: { message?: string } };
+    const data = (await res.json()) as GoogleEvent & { items?: GoogleEvent[]; nextPageToken?: string; error?: { message?: string } };
     if (!res.ok) throw new Error(`Google Calendar ${method} failed: ${data.error?.message ?? res.status}`);
     return data;
   }
@@ -94,6 +99,26 @@ export function createGoogleProvider(config: Config): CalendarProvider {
 
     async deleteEvent(auth, eventId) {
       await call(auth, `${EVENTS_URL}/${eventId}?sendUpdates=none`, "DELETE");
+    },
+
+    async busy(auth, from, to, hostTimezone) {
+      const instant = (t: GoogleTime | undefined) =>
+        t?.dateTime
+          ? Temporal.Instant.from(t.dateTime).toString()
+          : Temporal.PlainDate.from(t?.date ?? "").toZonedDateTime(hostTimezone).toInstant().toString();
+      const result: CalendarBusy[] = [];
+      let pageToken = "";
+      do {
+        const params = new URLSearchParams({ timeMin: from, timeMax: to, singleEvents: "true", maxResults: "2500" });
+        if (pageToken) params.set("pageToken", pageToken);
+        const page = await call(auth, `${EVENTS_URL}?${params}`, "GET");
+        for (const e of page?.items ?? []) {
+          if (e.status === "cancelled" || e.transparency === "transparent" || !e.start || !e.end) continue;
+          result.push({ start_utc: instant(e.start), end_utc: instant(e.end), eventId: e.id });
+        }
+        pageToken = page?.nextPageToken ?? "";
+      } while (pageToken);
+      return result;
     },
   };
 }

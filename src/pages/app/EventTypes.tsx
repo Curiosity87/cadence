@@ -18,6 +18,11 @@ export function EventTypes() {
     await navigator.clipboard.writeText(publicUrl(path));
     toast(t.common.linkCopied);
   };
+  const copyEmbed = async (et: EventType) => {
+    const code = `<iframe src="${publicUrl(`/${et.slug}`)}" title="${et.title.replace(/"/g, "&quot;")}" style="width:100%;height:720px;border:0" loading="lazy"></iframe>`;
+    await navigator.clipboard.writeText(code);
+    toast(t.eventTypes.embedCopied);
+  };
   const toggle = async (et: EventType) => {
     const updated = await api<EventType>(`/event-types/${et.id}`, { method: "PUT", body: { active: et.active ? 0 : 1 } });
     setTypes((list) => list?.map((x) => (x.id === et.id ? updated : x)) ?? null);
@@ -63,6 +68,7 @@ export function EventTypes() {
               <a href={publicUrl(`/${et.slug}`)} target="_blank" rel="noreferrer" style={{ fontSize: 14 }}>{t.eventTypes.viewBookingPage}</a>
               <div className="actions">
                 <button className="btn btn-ghost" onClick={() => copy(`/${et.slug}`)}>{t.common.copyLink}</button>
+                <button className="btn btn-ghost" onClick={() => copyEmbed(et)}>{t.eventTypes.embed}</button>
                 <Link className="btn btn-outline" to={`/app/event-types/${et.id}`}>{t.common.edit}</Link>
               </div>
             </div>

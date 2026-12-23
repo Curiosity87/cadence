@@ -16,9 +16,9 @@ import {
   sha256,
   verifyPassword,
 } from "./auth.ts";
-import type { CalendarProvider, ProviderAuth, Providers } from "./calendar.ts";
-import { addStarterSetup, type AvailabilityRule, type Booking, type CalendarProviderId, type EventType, type Host } from "./db.ts";
-import { buildEmails, type Change, type SendEmail } from "./notify.ts";
+import type { CalendarBusy, CalendarProvider, ProviderAuth, Providers } from "./calendar.ts";
+import { addStarterSetup, type Answer, type AvailabilityRule, type Booking, type CalendarProviderId, type EventType, type Host, type Question } from "./db.ts";
+import { buildEmails, parseAnswers, type Change, type SendEmail } from "./notify.ts";
 import { availableSlots, isSlotAvailable } from "./slots.ts";
 
 class HttpError extends Error {
@@ -55,11 +55,9 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     return host;
   };
   const eventBySlug = (host: Host, slug: string) => {
-    const et = db
-      .prepare("SELECT * FROM event_types WHERE host_id = ? AND slug = ? AND active = 1")
-      .get(host.id, slug) as EventType | undefined;
+    const et = db.prepare("SELECT * FROM event_types WHERE host_id = ? AND slug = ? AND active = 1").get(host.id, slug);
     if (!et) throw new HttpError(404, "This event type is not available.");
-    return et;
+    return toEventType(et);
   };
   const rulesFor = (hostId: number) =>
     db.prepare("SELECT * FROM availability_rules WHERE host_id = ? ORDER BY weekday, start_minute").all(hostId) as AvailabilityRule[];
@@ -76,7 +74,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     return booking;
   };
   const bookingContext = (b: Booking) => {
-    const eventType = db.prepare("SELECT * FROM event_types WHERE id = ?").get(b.event_type_id) as EventType;
+    const eventType = toEventType(db.prepare("SELECT * FROM event_types WHERE id = ?").get(b.event_type_id));
     const host = db.prepare("SELECT * FROM hosts WHERE id = ?").get(eventType.host_id) as Host;
     return { booking: b, eventType, host };
   };
@@ -137,6 +135,94 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     })();
   }
 
+  /**
+   * Sends a new booking to the host's webhook in the background, in the format the MGX control panel
+   * expects at POST /api/bokningar. The booking token is the id, so a retry never creates a duplicate.
+   * A webhook failure is logged and retried a few times, but never fails the booking.
+   */
+  function postWebhook(token: string) {
+    const { booking: b, eventType, host } = bookingContext(bookingByToken(token));
+    if (!host.webhook_url) return;
+    const hook = { url: host.webhook_url, secret: host.webhook_secret };
+    const payload = {
+      namn: b.invitee_name,
+      foretag: b.company || b.invitee_name,
+      epost: b.invitee_email,
+      typ: "demo",
+      tid: b.start_utc,
+      minuter: Math.min(480, Math.max(15, eventType.duration)),
+      meddelande: [eventType.title, answerLines(b), b.notes].filter(Boolean).join("\n\n").slice(0, 5000),
+      kalla: new URL(config.publicUrl).host,
+      id: b.token,
+    };
+    void (async () => {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          const res = await fetch(hook.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(hook.secret ? { Authorization: `Bearer ${hook.secret}` } : {}) },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (res.ok) return void console.log(`Booking ${b.id} sent to webhook (${res.status})`);
+          const detail = (await res.text()).slice(0, 300);
+          console.error(`Webhook answered ${res.status} for booking ${b.id}: ${detail}`);
+          if (res.status >= 400 && res.status < 500 && res.status !== 429) return; // won't get better by retrying
+        } catch (err) {
+          console.error(`Webhook failed for booking ${b.id} (attempt ${attempt}):`, (err as Error).message);
+        }
+        await new Promise((r) => setTimeout(r, attempt * 15_000));
+      }
+    })();
+  }
+
+  const busyCache = new Map<string, { at: number; busy: CalendarBusy[] }>();
+  /**
+   * Busy times from the host's connected calendar, cached for a minute so browsing months stays fast.
+   * If the calendar can't be read, booking still works on Cadence's own bookings alone.
+   */
+  async function calendarBusy(host: Host, from: Temporal.Instant, to: Temporal.Instant, fresh = false) {
+    const provider = connected(host);
+    if (!provider) return [];
+    const key = `${host.id}|${host.calendar_provider}|${from}|${to}`;
+    const hit = busyCache.get(key);
+    if (!fresh && hit && hit.at > Date.now() - 60_000) return hit.busy;
+    try {
+      const busy = await provider.busy(authFor(host), from.toString(), to.toString(), host.timezone);
+      if (busyCache.size > 1000) busyCache.clear();
+      busyCache.set(key, { at: Date.now(), busy });
+      return busy;
+    } catch (err) {
+      console.error(`Could not read busy times from ${provider.id}:`, (err as Error).message);
+      return [];
+    }
+  }
+
+  /** Reminders a booking at this start time still needs: none inside 25 hours / 2 hours of booking. */
+  const reminderFlags = (start: Temporal.Instant) => {
+    const hoursAway = start.since(Temporal.Now.instant()).total("hours");
+    return { reminded_24h: hoursAway < 25 ? 1 : 0, reminded_1h: hoursAway < 2 ? 1 : 0 };
+  };
+
+  /** Emails invitees 24 hours and 1 hour before their meeting. Run every minute. */
+  function sendDueReminders(now = Temporal.Now.instant()) {
+    const at = (hours: number) => now.add({ hours }).toString();
+    const soon = db
+      .prepare("SELECT token FROM bookings WHERE status = 'active' AND reminded_1h = 0 AND start_utc > ? AND start_utc <= ?")
+      .all(now.toString(), at(1)) as { token: string }[];
+    for (const { token } of soon) {
+      db.prepare("UPDATE bookings SET reminded_1h = 1, reminded_24h = 1 WHERE token = ?").run(token);
+      notify({ kind: "reminder" }, token);
+    }
+    const tomorrow = db
+      .prepare("SELECT token FROM bookings WHERE status = 'active' AND reminded_24h = 0 AND start_utc > ? AND start_utc <= ?")
+      .all(at(2), at(24)) as { token: string }[];
+    for (const { token } of tomorrow) {
+      db.prepare("UPDATE bookings SET reminded_24h = 1 WHERE token = ?").run(token);
+      notify({ kind: "reminder" }, token);
+    }
+  }
+
   async function createCalendarEvent(b: Booking) {
     const { eventType, host } = bookingContext(b);
     const provider = connected(host);
@@ -145,7 +231,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
       const { eventId, meetingUrl } = await provider.createEvent(authFor(host), {
         requestId: b.token,
         summary: `${eventType.title}: ${b.invitee_name}`,
-        description: [b.notes, `${b.invitee_name} <${b.invitee_email}>`].filter(Boolean).join("\n\n"),
+        description: [b.notes, answerLines(b), `${b.invitee_name} <${b.invitee_email}>`].filter(Boolean).join("\n\n"),
         start: b.start_utc,
         end: b.end_utc,
       });
@@ -310,7 +396,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
 
   api.get("/public/:host", (req, res) => {
     const host = hostBySlug(req.params.host);
-    const eventTypes = db.prepare("SELECT * FROM event_types WHERE host_id = ? AND active = 1 ORDER BY duration").all(host.id);
+    const eventTypes = db.prepare("SELECT * FROM event_types WHERE host_id = ? AND active = 1 ORDER BY duration").all(host.id).map(toEventType);
     res.json({ host: publicHost(host), eventTypes });
   });
 
@@ -319,16 +405,22 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     res.json({ host: publicHost(host), eventType: eventBySlug(host, req.params.event) });
   });
 
-  api.get("/public/:host/:event/slots", (req, res) => {
+  api.get("/public/:host/:event/slots", async (req, res) => {
     const host = hostBySlug(req.params.host);
     const eventType = eventBySlug(host, req.params.event);
     const timezone = parseTimezone(req.query.tz);
     const month = parseMonth(req.query.month);
+    // Two days of margin each side covers every time zone and buffer.
+    const external = await calendarBusy(
+      host,
+      month.toPlainDate({ day: 1 }).subtract({ days: 2 }).toZonedDateTime("UTC").toInstant(),
+      month.toPlainDate({ day: month.daysInMonth }).add({ days: 2 }).toZonedDateTime("UTC").toInstant(),
+    );
     const days = availableSlots({
       eventType,
       hostTimezone: host.timezone,
       rules: rulesFor(host.id),
-      busy: busyFor(host.id),
+      busy: [...busyFor(host.id), ...external],
       from: month.toPlainDate({ day: 1 }),
       to: month.toPlainDate({ day: month.daysInMonth }),
       inviteeTimezone: timezone,
@@ -344,19 +436,27 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     const email = requireEmail(body.email);
     const timezone = parseTimezone(body.timezone);
     const start = parseInstant(body.start);
+    const answers: Answer[] = eventType.questions.map((q) => {
+      const answer = String(body.answers?.[q.id] ?? "").trim().slice(0, 1000);
+      if (q.required && !answer) throw new HttpError(400, `Please answer: ${q.label}`);
+      return { label: q.label, answer };
+    });
+    const external = await calendarBusy(host, start.subtract({ hours: 24 }), start.add({ hours: 24 }), true);
+    const flags = reminderFlags(start);
 
     // Check-then-insert inside one write transaction so two invitees can't take the same slot.
     const token = randomUUID();
     db.exec("BEGIN IMMEDIATE");
     try {
       const ok = isSlotAvailable(
-        { eventType, hostTimezone: host.timezone, rules: rulesFor(host.id), busy: busyFor(host.id), inviteeTimezone: timezone },
+        { eventType, hostTimezone: host.timezone, rules: rulesFor(host.id), busy: [...busyFor(host.id), ...external], inviteeTimezone: timezone },
         start.toString(),
       );
       if (!ok) throw new HttpError(409, "That time is no longer available. Please pick another.");
       db.prepare(
-        `INSERT INTO bookings (token, event_type_id, start_utc, end_utc, invitee_name, invitee_email, invitee_timezone, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO bookings (token, event_type_id, start_utc, end_utc, invitee_name, invitee_email, invitee_timezone, company, notes, created_at,
+           answers, reminded_24h, reminded_1h)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         token,
         eventType.id,
@@ -365,8 +465,12 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
         name,
         email,
         timezone,
+        String(body.company ?? "").trim().slice(0, 200),
         String(body.notes ?? "").slice(0, 2000),
         new Date().toISOString(),
+        JSON.stringify(answers),
+        flags.reminded_24h,
+        flags.reminded_1h,
       );
       db.exec("COMMIT");
     } catch (err) {
@@ -375,6 +479,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     }
     await createCalendarEvent(bookingByToken(token));
     notify({ kind: "booked" }, token);
+    postWebhook(token);
     res.status(201).json(bookingView(bookingByToken(token)));
   });
 
@@ -396,6 +501,11 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     const { eventType } = bookingView(b);
     const start = parseInstant(req.body?.start);
     const hostRow = db.prepare("SELECT * FROM hosts WHERE id = ?").get(eventType.host_id) as Host;
+    // The booking's own calendar event mustn't block moving it to an overlapping time.
+    const external = (await calendarBusy(hostRow, start.subtract({ hours: 24 }), start.add({ hours: 24 }), true)).filter(
+      (e) => !b.calendar_event_id || e.eventId !== b.calendar_event_id,
+    );
+    const flags = reminderFlags(start);
     db.exec("BEGIN IMMEDIATE");
     try {
       const ok = isSlotAvailable(
@@ -403,17 +513,15 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
           eventType,
           hostTimezone: hostRow.timezone,
           rules: rulesFor(hostRow.id),
-          busy: busyFor(hostRow.id, b.id),
+          busy: [...busyFor(hostRow.id, b.id), ...external],
           inviteeTimezone: b.invitee_timezone,
         },
         start.toString(),
       );
       if (!ok) throw new HttpError(409, "That time is no longer available. Please pick another.");
-      db.prepare("UPDATE bookings SET start_utc = ?, end_utc = ?, sequence = sequence + 1 WHERE id = ?").run(
-        start.toString(),
-        start.add({ minutes: eventType.duration }).toString(),
-        b.id,
-      );
+      db.prepare(
+        "UPDATE bookings SET start_utc = ?, end_utc = ?, sequence = sequence + 1, reminded_24h = ?, reminded_1h = ? WHERE id = ?",
+      ).run(start.toString(), start.add({ minutes: eventType.duration }).toString(), flags.reminded_24h, flags.reminded_1h, b.id);
       db.exec("COMMIT");
     } catch (err) {
       db.exec("ROLLBACK");
@@ -443,7 +551,12 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     if (language !== "en" && language !== "sv") throw new HttpError(400, "Language must be en or sv.");
     const emailVia = body.email_via ?? current.email_via;
     if (emailVia !== "smtp" && emailVia !== "microsoft") throw new HttpError(400, "email_via must be smtp or microsoft.");
-    db.prepare("UPDATE hosts SET name = ?, slug = ?, email = ?, timezone = ?, welcome = ?, language = ?, email_via = ? WHERE id = ?").run(
+    const webhookUrl = String(body.webhook_url ?? current.webhook_url).trim();
+    // shortcut: https-only blocks plain-http internal services, not https hosts on the server's network; add an allowlist if signup opens up.
+    if (webhookUrl && !/^https:\/\/[^\s/]+/.test(webhookUrl)) throw new HttpError(400, "The webhook URL must start with https://.");
+    db.prepare(
+      "UPDATE hosts SET name = ?, slug = ?, email = ?, timezone = ?, welcome = ?, language = ?, email_via = ?, webhook_url = ?, webhook_secret = ? WHERE id = ?",
+    ).run(
       requireText(body.name, "Name"),
       slug,
       email,
@@ -451,6 +564,8 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
       String(body.welcome ?? "").slice(0, 1000),
       language,
       emailVia,
+      webhookUrl.slice(0, 500),
+      String(body.webhook_secret ?? current.webhook_secret).trim().slice(0, 500),
       current.id,
     );
     res.json(ownerView(current.id));
@@ -514,7 +629,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
   });
 
   api.get("/event-types", (req, res) => {
-    res.json(db.prepare("SELECT * FROM event_types WHERE host_id = ? ORDER BY id").all(me(req).id));
+    res.json(db.prepare("SELECT * FROM event_types WHERE host_id = ? ORDER BY id").all(me(req).id).map(toEventType));
   });
 
   api.get("/event-types/:id", (req, res) => {
@@ -528,8 +643,8 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     const { lastInsertRowid } = db
       .prepare(
         `INSERT INTO event_types (host_id, title, slug, description, duration, color, location_kind, location_detail,
-           active, min_notice_minutes, buffer_minutes, max_days_ahead, slot_interval)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           active, min_notice_minutes, buffer_minutes, max_days_ahead, slot_interval, questions)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(hostId, ...eventTypeValues(v));
     res.status(201).json(ownEventType(hostId, String(lastInsertRowid)));
@@ -542,7 +657,8 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     assertSlugFree(hostId, v.slug, existing.id);
     db.prepare(
       `UPDATE event_types SET title = ?, slug = ?, description = ?, duration = ?, color = ?, location_kind = ?,
-         location_detail = ?, active = ?, min_notice_minutes = ?, buffer_minutes = ?, max_days_ahead = ?, slot_interval = ?
+         location_detail = ?, active = ?, min_notice_minutes = ?, buffer_minutes = ?, max_days_ahead = ?, slot_interval = ?,
+         questions = ?
        WHERE id = ?`,
     ).run(...eventTypeValues(v), existing.id);
     res.json(ownEventType(hostId, req.params.id));
@@ -630,9 +746,9 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
   }
 
   function ownEventType(hostId: number, id: string) {
-    const et = db.prepare("SELECT * FROM event_types WHERE id = ? AND host_id = ?").get(Number(id), hostId) as EventType | undefined;
+    const et = db.prepare("SELECT * FROM event_types WHERE id = ? AND host_id = ?").get(Number(id), hostId);
     if (!et) throw new HttpError(404, "Event type not found.");
-    return et;
+    return toEventType(et);
   }
 
   function assertSlugFree(hostId: number, slug: string, exceptId: number) {
@@ -640,8 +756,21 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     if (clash) throw new HttpError(409, "Another event type already uses that URL.");
   }
 
-  return api;
+  return Object.assign(api, { sendDueReminders });
 }
+
+const toEventType = (row: unknown): EventType => {
+  const r = row as Omit<EventType, "questions"> & { questions: string };
+  let questions: Question[] = [];
+  try {
+    questions = JSON.parse(r.questions || "[]");
+  } catch {}
+  return { ...r, questions };
+};
+
+/** "Question: answer" lines for the calendar event and webhook. */
+const answerLines = (b: Booking) =>
+  [b.company && `Company: ${b.company}`, ...parseAnswers(b.answers).map((a) => `${a.label}: ${a.answer}`)].filter(Boolean).join("\n");
 
 type EventTypeInput = Omit<EventType, "id" | "host_id">;
 
@@ -665,6 +794,7 @@ function parseEventType(body: Record<string, unknown> | undefined): EventTypeInp
     buffer_minutes: intInRange(b.buffer_minutes ?? 0, "Buffer", 0, 240),
     max_days_ahead: intInRange(b.max_days_ahead ?? 60, "Booking window", 1, 365),
     slot_interval: intInRange(b.slot_interval ?? 30, "Start time increment", 5, 240),
+    questions: parseQuestions(b.questions),
   };
 }
 
@@ -682,7 +812,20 @@ function eventTypeValues(v: EventTypeInput) {
     v.buffer_minutes,
     v.max_days_ahead,
     v.slot_interval,
+    JSON.stringify(v.questions),
   ] as const;
+}
+
+function parseQuestions(value: unknown): Question[] {
+  const list = Array.isArray(value) ? value : [];
+  if (list.length > 10) throw new HttpError(400, "An event type can have at most 10 questions.");
+  const seen = new Set<string>();
+  return list.map((q: Partial<Question>, i) => {
+    let id = String(q?.id ?? "");
+    if (!/^[a-z0-9-]{1,40}$/i.test(id) || seen.has(id)) id = `q${i}`;
+    seen.add(id);
+    return { id, label: requireText(q?.label, "Question"), required: !!q?.required };
+  });
 }
 
 function publicHost(h: Host) {
