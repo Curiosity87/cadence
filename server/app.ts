@@ -3,8 +3,21 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Config } from "./config.ts";
 import { randomBytes } from "node:crypto";
+import {
+  SESSION_COOKIE,
+  SESSION_DAYS,
+  createRateLimit,
+  createSession,
+  hashPassword,
+  hostForSession,
+  newToken,
+  readCookie,
+  safeEqual,
+  sha256,
+  verifyPassword,
+} from "./auth.ts";
 import type { CalendarProvider, ProviderAuth, Providers } from "./calendar.ts";
-import type { AvailabilityRule, Booking, CalendarProviderId, EventType, Host } from "./db.ts";
+import { addStarterSetup, type AvailabilityRule, type Booking, type CalendarProviderId, type EventType, type Host } from "./db.ts";
 import { buildEmails, type Change, type SendEmail } from "./notify.ts";
 import { availableSlots, isSlotAvailable } from "./slots.ts";
 
@@ -15,8 +28,6 @@ class HttpError extends Error {
     this.status = status;
   }
 }
-
-const HOST_ID = 1; // Single-host app: there is no login, the host dashboard edits host 1.
 
 export type Integrations = { config: Config; providers: Providers; smtp: SendEmail | null };
 
@@ -31,7 +42,13 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     res.json({ ok: true });
   });
 
-  const getHost = () => db.prepare("SELECT * FROM hosts WHERE id = ?").get(HOST_ID) as Host;
+  const getHost = (id: number) => db.prepare("SELECT * FROM hosts WHERE id = ?").get(id) as Host;
+  /** The signed-in host; every dashboard route starts here. */
+  const me = (req: Request) => {
+    const host = hostForSession(db, readCookie(req.headers.cookie, SESSION_COOKIE));
+    if (!host) throw new HttpError(401, "Please log in.");
+    return host;
+  };
   const hostBySlug = (slug: string) => {
     const host = db.prepare("SELECT * FROM hosts WHERE slug = ?").get(slug) as Host | undefined;
     if (!host) throw new HttpError(404, "This scheduling page does not exist.");
@@ -68,14 +85,14 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     const { calendar_event_id: _, ...booking } = b;
     return { booking, eventType, host: publicHost(host), emailed: emailSender(host) !== null };
   };
-  const ownerView = () => {
-    const { calendar_refresh_token, ...host } = getHost();
+  const ownerView = (id: number) => {
+    const { calendar_refresh_token, password_hash: _p, reset_hash: _r, reset_expires: _e, ...host } = getHost(id);
     return {
       ...host,
       calendar_provider: calendar_refresh_token ? host.calendar_provider : "",
       providers_configured: { google: providers.google.configured(), microsoft: providers.microsoft.configured() },
       smtp_configured: smtp !== null,
-      email_enabled: emailSender(getHost()) !== null,
+      email_enabled: emailSender(getHost(id)) !== null,
     };
   };
 
@@ -156,9 +173,137 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     }
   }
 
-  api.get("/locale", (_req, res) => {
-    const host = getHost();
-    res.json({ language: host.language, hostSlug: host.slug });
+  // Signed out, the landing page follows the first host (its "try booking" link and language).
+  api.get("/locale", (req, res) => {
+    const host = hostForSession(db, readCookie(req.headers.cookie, SESSION_COOKIE)) ?? getHost(1);
+    res.json({ language: host?.language ?? "en", hostSlug: host?.slug ?? "" });
+  });
+
+  // ---------- Accounts ----------
+
+  const loginLimit = createRateLimit(10, 15 * 60_000);
+  const secureCookie = config.publicUrl.startsWith("https://");
+  const startSession = (res: Response, hostId: number) => {
+    res.cookie(SESSION_COOKIE, createSession(db, hostId), {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: secureCookie,
+      path: "/",
+      maxAge: SESSION_DAYS * 86_400_000,
+    });
+  };
+  const hostByEmail = (email: string) =>
+    db.prepare("SELECT * FROM hosts WHERE lower(email) = lower(?)").get(email.trim()) as Host | undefined;
+  const requirePassword = (value: unknown) => {
+    const s = String(value ?? "");
+    if (s.length < 8) throw new HttpError(400, "Password must be at least 8 characters.");
+    if (s.length > 200) throw new HttpError(400, "Password is too long.");
+    return s;
+  };
+
+  api.get("/auth/config", (_req, res) => {
+    res.json({ signupOpen: config.signupCode !== "", resetByEmail: smtp !== null });
+  });
+
+  api.post("/auth/signup", (req, res) => {
+    const body = req.body ?? {};
+    if (!config.signupCode) throw new HttpError(403, "Registration is closed.");
+    if (!safeEqual(String(body.code ?? "").trim(), config.signupCode)) throw new HttpError(403, "Wrong invite code.");
+    const name = requireText(body.name, "Name");
+    const email = requireEmail(body.email);
+    const slug = requireSlug(body.slug);
+    const password = requirePassword(body.password);
+    const language = body.language === "sv" ? "sv" : "en";
+    let timezone = "Europe/Stockholm";
+    try {
+      timezone = parseTimezone(body.timezone);
+    } catch {}
+    if (hostByEmail(email)) throw new HttpError(409, "An account with that email already exists.");
+    if (db.prepare("SELECT id FROM hosts WHERE slug = ?").get(slug)) throw new HttpError(409, "That URL is taken.");
+    db.exec("BEGIN");
+    try {
+      const { lastInsertRowid } = db
+        .prepare("INSERT INTO hosts (name, slug, email, timezone, language, password_hash) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(name, slug, email, timezone, language, hashPassword(password));
+      addStarterSetup(db, Number(lastInsertRowid), language);
+      db.exec("COMMIT");
+      startSession(res, Number(lastInsertRowid));
+      res.status(201).json(ownerView(Number(lastInsertRowid)));
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  });
+
+  api.post("/auth/login", (req, res) => {
+    const email = String(req.body?.email ?? "");
+    // Limited per IP and per account: behind a proxy the IP alone can be forged via X-Forwarded-For.
+    const keys = [req.ip ?? "", `account:${email.trim().toLowerCase()}`];
+    if (keys.some(loginLimit.blocked)) throw new HttpError(429, "Too many attempts. Try again in a few minutes.");
+    const host = hostByEmail(email) ?? (db.prepare("SELECT * FROM hosts WHERE slug = lower(?)").get(email.trim()) as Host | undefined);
+    if (!host?.password_hash || !verifyPassword(String(req.body?.password ?? ""), host.password_hash)) {
+      keys.forEach(loginLimit.fail);
+      throw new HttpError(401, "Wrong email or password.");
+    }
+    startSession(res, host.id);
+    res.json(ownerView(host.id));
+  });
+
+  api.post("/auth/logout", (req, res) => {
+    const token = readCookie(req.headers.cookie, SESSION_COOKIE);
+    if (token) db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(sha256(token));
+    res.clearCookie(SESSION_COOKIE, { path: "/" });
+    res.status(204).end();
+  });
+
+  // Always answers the same, so it can't be used to find out which emails have accounts.
+  api.post("/auth/forgot", async (req, res) => {
+    const email = String(req.body?.email ?? "");
+    const keys = [req.ip ?? "", `account:${email.trim().toLowerCase()}`];
+    if (keys.some(loginLimit.blocked)) throw new HttpError(429, "Too many attempts. Try again in a few minutes.");
+    keys.forEach(loginLimit.fail);
+    const host = hostByEmail(email);
+    if (host) {
+      const token = newToken();
+      const expires = new Date(Date.now() + 60 * 60_000).toISOString();
+      db.prepare("UPDATE hosts SET reset_hash = ?, reset_expires = ? WHERE id = ?").run(sha256(token), expires, host.id);
+      const url = `${config.publicUrl}/reset/${token}`;
+      const sv = host.language === "sv";
+      const text = sv
+        ? `Hej ${host.name},\n\nKlicka på länken för att välja ett nytt lösenord. Den gäller i en timme.\n\n${url}\n\nBad du inte om det här kan du strunta i mejlet.`
+        : `Hi ${host.name},\n\nFollow this link to choose a new password. It works for one hour.\n\n${url}\n\nIf you didn't ask for this, you can ignore this email.`;
+      if (!smtp) console.log(`[password reset not emailed: SMTP is not configured] ${host.email}: ${url}`);
+      else {
+        try {
+          await smtp({ to: host.email, subject: sv ? "Nytt lösenord" : "Reset your password", text, html: "" });
+        } catch (err) {
+          console.error("Could not send password reset email:", err);
+        }
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  api.post("/auth/reset", (req, res) => {
+    const token = String(req.body?.token ?? "");
+    const password = requirePassword(req.body?.password);
+    const host = db
+      .prepare("SELECT * FROM hosts WHERE reset_hash = ? AND reset_hash != '' AND reset_expires > ?")
+      .get(sha256(token), new Date().toISOString()) as Host | undefined;
+    if (!host) throw new HttpError(400, "This reset link has expired. Ask for a new one.");
+    db.prepare("UPDATE hosts SET password_hash = ?, reset_hash = '', reset_expires = '' WHERE id = ?").run(hashPassword(password), host.id);
+    db.prepare("DELETE FROM sessions WHERE host_id = ?").run(host.id);
+    startSession(res, host.id);
+    res.json(ownerView(host.id));
+  });
+
+  api.post("/auth/password", (req, res) => {
+    const host = me(req);
+    if (!verifyPassword(String(req.body?.current ?? ""), host.password_hash)) throw new HttpError(400, "Your current password is wrong.");
+    db.prepare("UPDATE hosts SET password_hash = ? WHERE id = ?").run(hashPassword(requirePassword(req.body?.password)), host.id);
+    db.prepare("DELETE FROM sessions WHERE host_id = ?").run(host.id);
+    startSession(res, host.id);
+    res.json({ ok: true });
   });
 
   // ---------- Public booking pages ----------
@@ -281,16 +426,19 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
 
   // ---------- Host dashboard ----------
 
-  api.get("/me", (_req, res) => {
-    res.json(ownerView());
+  api.get("/me", (req, res) => {
+    res.json(ownerView(me(req).id));
   });
 
   api.put("/me", (req, res) => {
+    const current = me(req);
     const body = req.body ?? {};
     const slug = requireSlug(body.slug);
-    const clash = db.prepare("SELECT id FROM hosts WHERE slug = ? AND id != ?").get(slug, HOST_ID);
+    const clash = db.prepare("SELECT id FROM hosts WHERE slug = ? AND id != ?").get(slug, current.id);
     if (clash) throw new HttpError(409, "That URL is taken.");
-    const current = getHost();
+    const email = requireEmail(body.email);
+    const emailClash = db.prepare("SELECT id FROM hosts WHERE lower(email) = lower(?) AND id != ?").get(email, current.id);
+    if (emailClash) throw new HttpError(409, "Another account uses that email.");
     const language = body.language ?? current.language;
     if (language !== "en" && language !== "sv") throw new HttpError(400, "Language must be en or sv.");
     const emailVia = body.email_via ?? current.email_via;
@@ -298,19 +446,19 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     db.prepare("UPDATE hosts SET name = ?, slug = ?, email = ?, timezone = ?, welcome = ?, language = ?, email_via = ? WHERE id = ?").run(
       requireText(body.name, "Name"),
       slug,
-      requireEmail(body.email),
+      email,
       parseTimezone(body.timezone),
       String(body.welcome ?? "").slice(0, 1000),
       language,
       emailVia,
-      HOST_ID,
+      current.id,
     );
-    res.json(ownerView());
+    res.json(ownerView(current.id));
   });
 
   // ---------- Calendar connection (Google or Microsoft 365) ----------
 
-  const pendingStates = new Map<string, { provider: CalendarProviderId; expires: number }>();
+  const pendingStates = new Map<string, { provider: CalendarProviderId; hostId: number; expires: number }>();
   const providerParam = (value: string) => {
     const id = PROVIDER_IDS.find((p) => p === value);
     if (!id) throw new HttpError(404, "Unknown calendar provider.");
@@ -318,10 +466,11 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
   };
 
   api.get("/calendar/:provider/connect", (req, res) => {
+    const host = me(req);
     const provider = providerParam(req.params.provider);
     if (!provider.configured()) throw new HttpError(400, `${provider.id} is not configured on the server.`);
     const state = randomBytes(16).toString("hex");
-    pendingStates.set(state, { provider: provider.id, expires: Date.now() + 10 * 60_000 });
+    pendingStates.set(state, { provider: provider.id, hostId: host.id, expires: Date.now() + 10 * 60_000 });
     res.redirect(provider.authUrl(state));
   });
 
@@ -339,7 +488,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     }
     try {
       const { refreshToken, email } = await provider.exchangeCode(String(req.query.code ?? ""));
-      const previous = getHost();
+      const previous = getHost(pending.hostId);
       if (previous.calendar_refresh_token && previous.calendar_provider) {
         await providers[previous.calendar_provider].revoke(previous.calendar_refresh_token);
       }
@@ -347,7 +496,7 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
         provider.id,
         refreshToken,
         email,
-        HOST_ID,
+        previous.id,
       );
       back({ calendar: "connected", provider: provider.id });
     } catch (err) {
@@ -355,59 +504,63 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     }
   });
 
-  api.post("/calendar/disconnect", async (_req, res) => {
-    const host = getHost();
+  api.post("/calendar/disconnect", async (req, res) => {
+    const host = me(req);
     if (host.calendar_refresh_token && host.calendar_provider) {
       await providers[host.calendar_provider].revoke(host.calendar_refresh_token);
     }
-    db.prepare("UPDATE hosts SET calendar_provider = '', calendar_refresh_token = '', calendar_email = '' WHERE id = ?").run(HOST_ID);
-    res.json(ownerView());
+    db.prepare("UPDATE hosts SET calendar_provider = '', calendar_refresh_token = '', calendar_email = '' WHERE id = ?").run(host.id);
+    res.json(ownerView(host.id));
   });
 
-  api.get("/event-types", (_req, res) => {
-    res.json(db.prepare("SELECT * FROM event_types WHERE host_id = ? ORDER BY id").all(HOST_ID));
+  api.get("/event-types", (req, res) => {
+    res.json(db.prepare("SELECT * FROM event_types WHERE host_id = ? ORDER BY id").all(me(req).id));
   });
 
   api.get("/event-types/:id", (req, res) => {
-    res.json(ownEventType(req.params.id));
+    res.json(ownEventType(me(req).id, req.params.id));
   });
 
   api.post("/event-types", (req, res) => {
+    const hostId = me(req).id;
     const v = parseEventType(req.body);
-    assertSlugFree(v.slug, 0);
+    assertSlugFree(hostId, v.slug, 0);
     const { lastInsertRowid } = db
       .prepare(
         `INSERT INTO event_types (host_id, title, slug, description, duration, color, location_kind, location_detail,
            active, min_notice_minutes, buffer_minutes, max_days_ahead, slot_interval)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(HOST_ID, ...eventTypeValues(v));
-    res.status(201).json(ownEventType(String(lastInsertRowid)));
+      .run(hostId, ...eventTypeValues(v));
+    res.status(201).json(ownEventType(hostId, String(lastInsertRowid)));
   });
 
   api.put("/event-types/:id", (req, res) => {
-    const existing = ownEventType(req.params.id);
+    const hostId = me(req).id;
+    const existing = ownEventType(hostId, req.params.id);
     const v = parseEventType({ ...existing, ...req.body });
-    assertSlugFree(v.slug, existing.id);
+    assertSlugFree(hostId, v.slug, existing.id);
     db.prepare(
       `UPDATE event_types SET title = ?, slug = ?, description = ?, duration = ?, color = ?, location_kind = ?,
          location_detail = ?, active = ?, min_notice_minutes = ?, buffer_minutes = ?, max_days_ahead = ?, slot_interval = ?
        WHERE id = ?`,
     ).run(...eventTypeValues(v), existing.id);
-    res.json(ownEventType(req.params.id));
+    res.json(ownEventType(hostId, req.params.id));
   });
 
   api.delete("/event-types/:id", (req, res) => {
-    const existing = ownEventType(req.params.id);
+    const existing = ownEventType(me(req).id, req.params.id);
     db.prepare("DELETE FROM event_types WHERE id = ?").run(existing.id);
     res.status(204).end();
   });
 
-  api.get("/availability", (_req, res) => {
-    res.json({ timezone: getHost().timezone, rules: rulesFor(HOST_ID) });
+  api.get("/availability", (req, res) => {
+    const host = me(req);
+    res.json({ timezone: host.timezone, rules: rulesFor(host.id) });
   });
 
   api.put("/availability", (req, res) => {
+    const hostId = me(req).id;
     const rules = Array.isArray(req.body?.rules) ? req.body.rules : null;
     if (!rules) throw new HttpError(400, "rules must be an array.");
     const parsed = rules.map((r: Partial<AvailabilityRule>) => {
@@ -421,15 +574,16 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
       return { weekday, start, end };
     });
     db.exec("BEGIN");
-    db.prepare("DELETE FROM availability_rules WHERE host_id = ?").run(HOST_ID);
+    db.prepare("DELETE FROM availability_rules WHERE host_id = ?").run(hostId);
     const insert = db.prepare("INSERT INTO availability_rules (host_id, weekday, start_minute, end_minute) VALUES (?, ?, ?, ?)");
-    for (const r of parsed) insert.run(HOST_ID, r.weekday, r.start, r.end);
-    if (req.body?.timezone) db.prepare("UPDATE hosts SET timezone = ? WHERE id = ?").run(parseTimezone(req.body.timezone), HOST_ID);
+    for (const r of parsed) insert.run(hostId, r.weekday, r.start, r.end);
+    if (req.body?.timezone) db.prepare("UPDATE hosts SET timezone = ? WHERE id = ?").run(parseTimezone(req.body.timezone), hostId);
     db.exec("COMMIT");
-    res.json({ timezone: getHost().timezone, rules: rulesFor(HOST_ID) });
+    res.json({ timezone: getHost(hostId).timezone, rules: rulesFor(hostId) });
   });
 
   api.get("/scheduled", (req, res) => {
+    const hostId = me(req).id;
     const view = String(req.query.view ?? "upcoming");
     const now = new Date().toISOString();
     const where =
@@ -441,14 +595,15 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
          FROM bookings b JOIN event_types e ON e.id = b.event_type_id
          WHERE e.host_id = ? AND ${where} ORDER BY b.start_utc ${order}`,
       )
-      .all(HOST_ID, now);
+      .all(hostId, now);
     res.json(rows);
   });
 
   api.post("/scheduled/:id/cancel", async (req, res) => {
+    const hostId = me(req).id;
     const b = db
       .prepare("SELECT b.* FROM bookings b JOIN event_types e ON e.id = b.event_type_id WHERE b.id = ? AND e.host_id = ?")
-      .get(Number(req.params.id), HOST_ID) as Booking | undefined;
+      .get(Number(req.params.id), hostId) as Booking | undefined;
     if (!b) throw new HttpError(404, "Booking not found.");
     await cancelBooking(b, String(req.body?.reason ?? ""), "host");
     res.json({ ok: true });
@@ -474,14 +629,14 @@ export function createApi(db: DatabaseSync, { config, providers, smtp }: Integra
     notify({ kind: "cancelled", by, reason: reason.slice(0, 1000) }, b.token);
   }
 
-  function ownEventType(id: string) {
-    const et = db.prepare("SELECT * FROM event_types WHERE id = ? AND host_id = ?").get(Number(id), HOST_ID) as EventType | undefined;
+  function ownEventType(hostId: number, id: string) {
+    const et = db.prepare("SELECT * FROM event_types WHERE id = ? AND host_id = ?").get(Number(id), hostId) as EventType | undefined;
     if (!et) throw new HttpError(404, "Event type not found.");
     return et;
   }
 
-  function assertSlugFree(slug: string, exceptId: number) {
-    const clash = db.prepare("SELECT id FROM event_types WHERE host_id = ? AND slug = ? AND id != ?").get(HOST_ID, slug, exceptId);
+  function assertSlugFree(hostId: number, slug: string, exceptId: number) {
+    const clash = db.prepare("SELECT id FROM event_types WHERE host_id = ? AND slug = ? AND id != ?").get(hostId, slug, exceptId);
     if (clash) throw new HttpError(409, "Another event type already uses that URL.");
   }
 
@@ -550,7 +705,7 @@ function requireEmail(value: unknown) {
 function requireSlug(value: unknown) {
   const s = String(value ?? "").trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(s)) throw new HttpError(400, "URLs may contain lowercase letters, numbers and dashes.");
-  if (["api", "app", "booking", "assets"].includes(s)) throw new HttpError(400, "That URL is reserved.");
+  if (["api", "app", "booking", "assets", "login", "signup", "forgot", "reset"].includes(s)) throw new HttpError(400, "That URL is reserved.");
   return s;
 }
 

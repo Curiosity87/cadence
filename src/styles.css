@@ -252,3 +252,5 @@ input, select, textarea { font: inherit; color: inherit; }
   .avail-row { grid-template-columns: 1fr; }
   .grid-2 { grid-template-columns: 1fr; }
 }
+.link-button { background: none; border: 0; padding: 0; color: var(--primary); font: inherit; cursor: pointer; }
+.link-button:hover { text-decoration: underline; }

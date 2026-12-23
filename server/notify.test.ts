@@ -5,7 +5,7 @@ import { buildEmails, type EmailContext } from "./notify.ts";
 
 const host: Host = {
   id: 1, name: "Kim Lidberg", slug: "kim", email: "kim@example.com", timezone: "Europe/Stockholm", welcome: "",
-  language: "en", calendar_provider: "google", calendar_refresh_token: "r", calendar_email: "", email_via: "smtp",
+  language: "en", calendar_provider: "google", calendar_refresh_token: "r", calendar_email: "", email_via: "smtp", password_hash: "", reset_hash: "", reset_expires: "",
 };
 const eventType = { id: 2, host_id: 1, title: "30 Minute Meeting", slug: "30min", duration: 30, location_kind: "online_meeting", location_detail: "" } as EventType;
 const booking: Booking = {

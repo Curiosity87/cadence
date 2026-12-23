@@ -26,8 +26,8 @@ export function Landing() {
           <a href="#features">{l.nav.features}</a>
         </nav>
         <div className="spacer" />
-        <Link to="/app" className="btn btn-outline hide-sm">{l.login}</Link>
-        <Link to="/app" className="btn btn-dark">{l.getStarted}</Link>
+        <Link to="/login" className="btn btn-outline hide-sm">{l.login}</Link>
+        <Link to="/signup" className="btn btn-dark">{l.getStarted}</Link>
       </header>
 
       <section className="mk-hero">
